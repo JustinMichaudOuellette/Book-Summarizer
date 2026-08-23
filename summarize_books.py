@@ -2,9 +2,12 @@
 """Summarize books (.txt) in a folder using Ollama and write results to a CSV.
 
 For each book the FULL text is fed to the model (mistral-nemo:12b by default).
+The raw text is first preprocessed: leading spaces are removed from each
+line, blank-line runs collapse into a single paragraph separator, and
+leading/trailing blank lines are dropped.
 Books that fit in the context window are summarized in one shot; bigger books
 are split into passages (~--chunk-size tokens, default 45000, near the safe
-limit), each summarized in 200-300 French words, then the passage summaries
+limit), each summarized in 300-400 French words, then the passage summaries
 are merged into the final ~500-word summary plus a 1-10 score.  The final
 reply is stored in the CSV (column "llm output") and shown on screen.
 
@@ -15,17 +18,22 @@ Usage examples:
 
 If the output CSV already exists, books already present in it (with a real
 reply, not "[ERROR]") are skipped automatically; re-running picks up where
-the previous run stopped.  Failed books are retried.
+the previous run stopped.  Failed books are retried.  The -n limit counts
+only books not yet in the CSV and takes the LAST N of them in sorted order,
+so re-running with the same -n analyzes the next N unprocessed books instead
+of re-skipping the already-processed ones.
 
 Press ESC at any time to stop (Ctrl-C also works); the current book is not
 recorded and will be retried on the next run.
 
-Each result is printed on screen AND appended to the CSV.
+Each result is printed on screen AND appended to the CSV.  For chunked
+books, every passage summary is also shown in full on screen, followed by
+the merged final summary.
 CSV columns: file path, llm output (the model's full plain-text reply).
 
 The prompt sent to the model is written in French and asks for a ~500-word
 summary of the book plus a score from 1 to 10, both in French.  Each passage
-summary is 200-300 words.  Books too big for the context window are never
+summary is 300-400 words.  Books too big for the context window are never
 truncated: they are chunked and the chunk summaries are merged.
 
 Context notes (16 GB VRAM): the default --num-ctx 49152 keeps the model stable
@@ -36,11 +44,15 @@ OLLAMA_KV_CACHE_TYPE=q8_0.
 """
 
 import argparse
+import bisect
 import csv
+import math
+import os
 import re
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import httpx
@@ -51,6 +63,8 @@ DEFAULT_NUM_CTX = 49152        # fits 16 GB VRAM with headroom (weights ~7 GB + 
 DEFAULT_CHUNK_SIZE = 45000     # ~safe limit: num_ctx(49152) - answer reserve(2500) - margin
 SUMMARY_WORDS = 500
 MIN_SUMMARY_WORDS = 350        # below this, ask the model for a longer summary
+MERGE_MIN_WORDS = MIN_SUMMARY_WORDS + 100   # the merge prompt asks for at least this
+                                             # many words: a bit more than the cutoff
 CHARS_PER_TOKEN = 3.5          # conservative estimate for French/English prose
 ANSWER_TOKEN_RESERVE = 2500    # tokens reserved for the model's answer
 VERBOSE = False                # set by --verbose
@@ -100,8 +114,10 @@ def start_esc_watcher():
     threading.Thread(target=_esc_watcher, daemon=True).start()
     print("Press ESC at any time to stop.", file=sys.stderr)
 # Fallback only used when a model does not expose its context length and the
-# user asks for auto-detection (--num-ctx 0).
-DEFAULT_FALLBACK_CONTEXT = 131072
+# user asks for auto-detection (--num-ctx 0).  Deliberately the documented
+# safe default: 131072 would offload layers to CPU and can crash the ollama
+# runner on this GPU.
+DEFAULT_FALLBACK_CONTEXT = DEFAULT_NUM_CTX
 
 
 def detect_context_length(client, model, num_ctx):
@@ -118,7 +134,7 @@ def detect_context_length(client, model, num_ctx):
         print(f"  warning: could not read context length for {model}: {exc}", file=sys.stderr)
     print(
         f"  warning: context length not exposed for {model}, using "
-        f"{DEFAULT_FALLBACK_CONTEXT} (native NeMo 128k; override with --num-ctx)",
+        f"{DEFAULT_FALLBACK_CONTEXT} (the safe default; override with --num-ctx)",
         file=sys.stderr,
     )
     return DEFAULT_FALLBACK_CONTEXT
@@ -133,8 +149,8 @@ SYSTEM_PROMPT = (
 )
 
 
-CHUNK_WORDS_MIN, CHUNK_WORDS_MAX = 200, 300   # per-chunk summary length (French)
-MIN_CHUNK_WORDS = 50                          # below this a chunk reply is retried
+CHUNK_WORDS_MIN, CHUNK_WORDS_MAX = 300, 400   # per-chunk summary length (French)
+MIN_CHUNK_WORDS = 100                         # below this a chunk reply is retried
 
 CHUNK_SYSTEM_PROMPT = (
     "Vous êtes un critique littéraire. On vous donne un passage d'un livre. "
@@ -144,9 +160,11 @@ CHUNK_SYSTEM_PROMPT = (
 
 MERGE_SYSTEM_PROMPT = (
     "Vous êtes un critique littéraire. On vous donne les résumés de tous les passages d'un livre. "
-    f"Rédigez un résumé final du livre ENTIER en français, d'environ {SUMMARY_WORDS} mots "
-    "(au moins 450). Terminez votre réponse par une note de 1 à 10 évaluant la qualité du livre, "
-    "sur une ligne séparée, par exemple : « Note : 8/10 ». N'utilisez pas de JSON."
+    f"Rédigez un résumé final DÉTAILLÉ du livre ENTIER en français, d'au moins {MERGE_MIN_WORDS} "
+    f"mots (idéalement environ {SUMMARY_WORDS}). Couvrez TOUS les passages fournis, pas seulement "
+    "les premiers, et structurez votre texte en plusieurs paragraphes (début, développement, fin). "
+    "Terminez votre réponse par une note de 1 à 10 évaluant la qualité du livre, sur une ligne "
+    "séparée, par exemple : « Note : 8/10 ». N'utilisez pas de JSON."
 )
 
 CHUNK_CORRECTIVE_NOTE = (
@@ -156,10 +174,57 @@ CHUNK_CORRECTIVE_NOTE = (
 )
 
 MERGE_CORRECTIVE_NOTE = (
-    " Votre réponse précédente était vide ou trop courte. Rédigez le résumé final du livre ENTIER "
-    f"d'environ {SUMMARY_WORDS} mots (au moins 450) en français, puis terminez par une note de "
-    "1 à 10 sur une ligne séparée, par exemple : « Note : 8/10 ». N'utilisez pas de JSON."
+    f" Votre réponse précédente était vide ou trop courte (moins de {MERGE_MIN_WORDS} mots). "
+    f"Rédigez un résumé final du livre ENTIER beaucoup plus long en français : au moins "
+    f"{MERGE_MIN_WORDS} mots, idéalement environ {SUMMARY_WORDS}. Développez chaque partie du "
+    "livre en plusieurs paragraphes et terminez par une note de 1 à 10 sur une ligne séparée, "
+    "par exemple : « Note : 8/10 ». N'utilisez pas de JSON."
 )
+
+# Lowercased substrings that unambiguously mark a model reply as an
+# error/refusal instead of a real summary (e.g. "[ERROR]", "je suis désolé,
+# je ne peux pas...", "failed to generate").  Deliberately narrow: common
+# French words like "exception", "impossible de" or "une erreur s'est
+# produite" also appear in legitimate book summaries, and a false positive
+# would fail a book for no reason.
+ERROR_MARKERS = (
+    "[error]",
+    "error:",
+    "je suis désolé",
+    "je suis desole",
+    "je ne peux",
+    "je n'ai pas pu",
+    "je ne saurais",
+    "failed to",
+    "internal server error",
+)
+
+
+def contains_error(raw):
+    """Return True if the model reply looks like an error rather than a summary."""
+    low = raw.lower()
+    return any(marker in low for marker in ERROR_MARKERS)
+
+
+def preprocess_text(text):
+    """Clean raw book text before sending it to the model.
+
+    Strips leading whitespace from each line, collapses runs of blank
+    lines into a single paragraph separator, and drops leading/trailing
+    blank lines.  Paragraph boundaries are preserved so chunk_text can
+    still split oversized books on paragraph breaks.
+    """
+    lines, blank = [], False
+    for line in text.splitlines():
+        if line.strip():
+            lines.append(line.lstrip())
+            blank = False
+        elif lines and not blank:  # one blank line separates paragraphs
+            lines.append("")
+            blank = True
+    while lines and not lines[-1].strip():  # drop trailing blank line(s)
+        lines.pop()
+    return "\n".join(lines)
 
 
 def build_user_message(text):
@@ -171,6 +236,11 @@ def build_user_message(text):
     )
 
 
+def _ollama_base_url():
+    """Return the ollama HTTP endpoint, honoring OLLAMA_HOST like the client."""
+    return os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+
+
 def raw_chat(client, model, system_prompt, user_content, context, timeout):
     """Call /api/chat directly with cache_prompt=false.
 
@@ -179,7 +249,7 @@ def raw_chat(client, model, system_prompt, user_content, context, timeout):
     churn between chunks.  Since our chunks share almost no prompt prefix, the
     cache is pure overhead here, so this path disables it.
     """
-    base = str(client._client.base_url).rstrip("/")
+    base = _ollama_base_url().rstrip("/")
     payload = {
         "model": model,
         "messages": [
@@ -253,64 +323,161 @@ CORRECTIVE_NOTE = (
 )
 
 
-def summarize_book(client, model, text, context):
-    """Summarize one book, retrying up to twice if the reply is empty.
+def _run_retries(client, model, user, context, label, system_prompt,
+                 corrective_note, validator, keep_best=False):
+    """Call the model up to 3 times with a corrective note appended on failure.
 
-    Returns the raw reply text.
+    `validator(raw)` must return None to accept the reply, ("short", reason)
+    for a too-short reply, or ("error", reason) for an error-looking reply
+    (never eligible for the fallback).  When `keep_best` is set and every
+    attempt is too short, the longest reply is returned with a warning
+    instead of raising, so the book still completes.
     """
-    user = build_user_message(text)
     last_exc = None
+    best, best_words = "", 0
     for attempt in range(3):
         raise_if_stop()
         try:
-            return chat_text(client, model, user, context, f"attempt {attempt + 1}")
+            raw = chat_text(client, model, user, context, f"{label} {attempt + 1}",
+                            system_prompt=system_prompt)
+            verdict = validator(raw)
+            if verdict is None:
+                return raw
+            status, reason = verdict
+            if keep_best and status == "short":
+                words = len(raw.split())
+                if words > best_words:
+                    best, best_words = raw, words
+            raise ValueError(reason)
         except Exception as exc:
             last_exc = exc
-            print(f"  ! retrying after bad reply: {str(exc)[:120]}", file=sys.stderr)
-            user = user + CORRECTIVE_NOTE
+            print(f"  ! retrying {label} after bad reply: {str(exc)[:120]}", file=sys.stderr)
+            user = user + corrective_note
+    if keep_best and best:
+        print(f"  ! all {label} attempts too short; using the longest one "
+              f"({best_words} words)", file=sys.stderr)
+        return best
     raise last_exc
+
+
+def _validate_summary(raw):
+    if contains_error(raw):
+        report_bad_reply("summary", raw, "looks like an error")
+        return ("error", "summary looks like an error")
+    return None
+
+
+def summarize_book(client, model, text, context):
+    """Summarize one book, retrying up to twice if the reply is bad.
+
+    Replies that look like an error (see contains_error) are treated as
+    failures and retried.  A too-short reply is handled upstream by
+    expand_summary, so it is not checked here.
+    """
+    user = build_user_message(text)
+    return _run_retries(client, model, user, context, "attempt", SYSTEM_PROMPT,
+                        CORRECTIVE_NOTE, _validate_summary)
+
+
+def _validate_expand(raw):
+    if contains_error(raw):
+        report_bad_reply("expansion", raw, "looks like an error")
+        return ("error", "expanded summary looks like an error")
+    words = len(raw.split())
+    if words < MIN_SUMMARY_WORDS:
+        report_bad_reply("expansion", raw, f"only {words} words")
+        return ("short", f"expanded summary too short ({words} words)")
+    return None
 
 
 def expand_summary(client, model, source, summary, context):
     """Ask for a longer summary when the first one is well under 500 words.
 
     `source` is the full book text (single-shot) or the joined chunk
-    summaries (chunked book).  Returns the raw reply text.
+    summaries (chunked book).  Replies that are shorter than
+    MIN_SUMMARY_WORDS words or that look like an error (see contains_error)
+    are treated as failures and retried.  If every attempt is still too
+    short, the longest one is returned with a warning instead of failing
+    the book; error-looking replies always raise.
     """
     user = (
         "Voici à nouveau le contenu du livre.\nCONTENU DU LIVRE DÉBUT\n"
         f"{source}\nCONTENU DU LIVRE FIN\n\n"
         f"Le résumé précédent ne faisait que {len(summary.split())} mots, mais il doit faire "
-        f"environ {SUMMARY_WORDS} mots (au moins 450). Réécrivez-le en un résumé beaucoup plus "
-        "détaillé de CE livre, en français, et terminez par la note de 1 à 10 sur une ligne "
-        "séparée (par exemple : « Note : 8/10 »)."
+        f"au moins {MERGE_MIN_WORDS} mots, idéalement environ {SUMMARY_WORDS}. Réécrivez-le en un "
+        "résumé beaucoup plus détaillé de CE livre, en français, et terminez par la note de 1 à 10 "
+        "sur une ligne séparée (par exemple : « Note : 8/10 »)."
     )
-    return chat_text(client, model, user, context, "expansion")
+    return _run_retries(client, model, user, context, "expansion", SYSTEM_PROMPT,
+                        CORRECTIVE_NOTE, _validate_expand, keep_best=True)
 
 
 def chunk_text(text, chunk_chars):
-    """Split text into chunks of at most chunk_chars chars, on paragraph boundaries."""
-    paragraphs = re.split(r"\n\s*\n", text.replace("\r\n", "\n"))
-    chunks, cur, cur_len = [], [], 0
+    """Split text into chunks of roughly equal size, at most chunk_chars chars.
+
+    Paragraphs are grouped so every chunk gets about the same share of the
+    text (total chars / number of chunks) instead of the first chunks being
+    full and the last one tiny.  Paragraph boundaries are preserved; a single
+    paragraph larger than chunk_chars is hard-cut.
+    """
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.replace("\r\n", "\n")) if p.strip()]
+    if not paragraphs:
+        return []
+
+    # Paragraphs alone too big for one chunk are hard-cut into pieces.
+    pieces = []
     for p in paragraphs:
-        p = p.strip()
-        if not p:
+        if len(p) > chunk_chars:
+            pieces.extend(p[i : i + chunk_chars] for i in range(0, len(p), chunk_chars))
+        else:
+            pieces.append(p)
+    paragraphs = pieces
+
+    sep = 2  # "\n\n" between paragraphs
+    total = sum(len(p) for p in paragraphs) + sep * (len(paragraphs) - 1)
+    n_chunks = max(1, math.ceil(total / chunk_chars))
+    target = total / n_chunks
+
+    # Cumulative char counts (separators included) up to each paragraph.
+    cum, acc = [], 0
+    for i, p in enumerate(paragraphs):
+        acc += len(p) + (sep if i else 0)
+        cum.append(acc)
+
+    # For each fair share k*target, split at the paragraph whose cumulative
+    # size is closest to it.  Duplicate boundaries (one paragraph spanning
+    # more than a share) simply merge two chunks.
+    bounds = set()
+    for k in range(1, n_chunks):
+        pos = bisect.bisect_left(cum, k * target)
+        candidates = [i for i in (pos - 1, pos) if 0 <= i < len(cum)]
+        bounds.add(min(candidates, key=lambda i: abs(cum[i] - k * target)) + 1)
+
+    chunks, start = [], 0
+    for boundary in sorted(bounds) + [len(paragraphs)]:
+        if boundary > start:
+            chunks.append("\n\n".join(paragraphs[start:boundary]))
+        start = boundary
+
+    # A boundary chunk can still exceed the cap when a paragraph near a split
+    # point is large; re-split those with a plain cap-only greedy pass.
+    fixed = []
+    for chunk in chunks:
+        if len(chunk) <= chunk_chars:
+            fixed.append(chunk)
             continue
-        if len(p) > chunk_chars:  # one paragraph alone is too big: hard-cut it
-            if cur:
-                chunks.append("\n\n".join(cur))
+        cur, cur_len = [], 0
+        for p in chunk.split("\n\n"):
+            add = len(p) + (sep if cur else 0)
+            if cur and cur_len + add > chunk_chars:
+                fixed.append("\n\n".join(cur))
                 cur, cur_len = [], 0
-            for i in range(0, len(p), chunk_chars):
-                chunks.append(p[i : i + chunk_chars])
-            continue
-        if cur and cur_len + len(p) + 2 > chunk_chars:
-            chunks.append("\n\n".join(cur))
-            cur, cur_len = [], 0
-        cur.append(p)
-        cur_len += len(p) + 2
-    if cur:
-        chunks.append("\n\n".join(cur))
-    return chunks
+                add = len(p)
+            cur.append(p)
+            cur_len += add
+        if cur:
+            fixed.append("\n\n".join(cur))
+    return fixed
 
 
 def build_chunk_message(chunk_text):
@@ -322,50 +489,84 @@ def build_chunk_message(chunk_text):
     )
 
 
+def _validate_chunk(raw):
+    words = len(raw.split())
+    if words < MIN_CHUNK_WORDS:
+        report_bad_reply("chunk", raw, f"only {words} words")
+        return ("error", f"chunk summary too short ({words} words)")
+    return None
+
+
 def summarize_chunk(client, model, chunk, context):
-    """Summarize one chunk (200-300 French words), retrying up to twice.
+    """Summarize one chunk (300-400 French words), retrying up to twice.
 
     Replies shorter than MIN_CHUNK_WORDS words are treated as failures and
     retried, so a degenerate reply (e.g. "#") cannot pollute the merge.
     """
     user = build_chunk_message(chunk)
-    last_exc = None
-    for attempt in range(3):
-        raise_if_stop()
-        try:
-            raw = chat_text(client, model, user, context, f"essai {attempt + 1}",
-                            system_prompt=CHUNK_SYSTEM_PROMPT)
-            if len(raw.split()) < MIN_CHUNK_WORDS:
-                raise ValueError(f"chunk summary too short ({len(raw.split())} words)")
-            return raw
-        except Exception as exc:
-            last_exc = exc
-            print(f"  ! retrying chunk after bad reply: {str(exc)[:120]}", file=sys.stderr)
-            user = user + CHUNK_CORRECTIVE_NOTE
-    raise last_exc
+    return _run_retries(client, model, user, context, "essai", CHUNK_SYSTEM_PROMPT,
+                        CHUNK_CORRECTIVE_NOTE, _validate_chunk)
+
+
+def _validate_merge(raw):
+    if contains_error(raw):
+        report_bad_reply("merge", raw, "looks like an error")
+        return ("error", "merge summary looks like an error")
+    words = len(raw.split())
+    if words < MIN_SUMMARY_WORDS:
+        report_bad_reply("merge", raw, f"only {words} words")
+        return ("short", f"merge summary too short ({words} words)")
+    return None
 
 
 def merge_summaries(client, model, summaries, context):
-    """Merge per-chunk summaries into the final book summary, retrying up to twice."""
+    """Merge per-chunk summaries into the final book summary, retrying up to twice.
+
+    Replies that are shorter than MIN_SUMMARY_WORDS words or that look like
+    an error (see contains_error) are treated as failures and retried.
+    If every attempt is still too short, the longest one is returned with a
+    warning instead of failing the book (main() then gives expand_summary
+    one more chance); error-looking replies always raise.
+    """
     body = "\n\n".join(f"- {s}" for s in summaries)
     user = (
         "RÉSUMÉS DES PASSAGES DU LIVRE\n"
         f"{body}\n\n"
-        f"Rédigez maintenant le résumé final du livre ENTIER en français, d'environ "
-        f"{SUMMARY_WORDS} mots (au moins 450), et terminez par une note de 1 à 10 sur une "
-        "ligne séparée (par exemple : « Note : 8/10 »)."
+        f"Ce livre a été découpé en {len(summaries)} passages, résumés ci-dessus. Rédigez "
+        f"maintenant le résumé final du livre ENTIER en français : au moins {MERGE_MIN_WORDS} "
+        f"mots, idéalement environ {SUMMARY_WORDS}. Le résumé doit couvrir TOUS les passages et "
+        "comporter plusieurs paragraphes. Terminez par une note de 1 à 10 sur une ligne séparée "
+        "(par exemple : « Note : 8/10 »)."
     )
-    last_exc = None
-    for attempt in range(3):
-        raise_if_stop()
-        try:
-            return chat_text(client, model, user, context, f"merge {attempt + 1}",
-                             system_prompt=MERGE_SYSTEM_PROMPT)
-        except Exception as exc:
-            last_exc = exc
-            print(f"  ! retrying merge after bad reply: {str(exc)[:120]}", file=sys.stderr)
-            user = user + MERGE_CORRECTIVE_NOTE
-    raise last_exc
+    return _run_retries(client, model, user, context, "merge", MERGE_SYSTEM_PROMPT,
+                        MERGE_CORRECTIVE_NOTE, _validate_merge, keep_best=True)
+
+
+BAD_REPLY_HEAD = 300           # chars of a rejected reply shown by default (full in --verbose)
+
+
+def report_bad_reply(label, raw, reason):
+    """Print a rejected LLM reply so the user can see why a retry happened.
+
+    Only the first BAD_REPLY_HEAD chars are shown by default: a rejected
+    "too short" reply is usually a near-complete summary, and printing it in
+    full makes the book's content appear twice on screen.  Use --verbose for
+    the full text.
+    """
+    print(f"  ! {label}: bad reply ({reason}):", file=sys.stderr)
+    if VERBOSE:
+        print(raw, file=sys.stderr)
+    else:
+        head = raw if len(raw) <= BAD_REPLY_HEAD else raw[:BAD_REPLY_HEAD] + " ..."
+        print(head, file=sys.stderr)
+    print(file=sys.stderr)
+
+
+def print_llm_output(label, text):
+    """Show one raw LLM output in full on screen (e.g. a passage summary)."""
+    print(f"----- {label} -----")
+    print(text)
+    print(flush=True)
 
 
 def print_result(path, raw):
@@ -396,6 +597,28 @@ def already_done(output_path):
     return done
 
 
+def _rewrite_csv(output, new_rows):
+    """Rewrite the CSV deduplicated: last row per path wins.
+
+    Keeps rows from previous runs, lets this run's rows replace earlier ones
+    for the same path (so a book that failed then succeeded does not keep a
+    stale [ERROR] row), and always writes the header.
+    """
+    rows = {}
+    if output.exists() and output.stat().st_size:
+        with open(output, newline="", encoding="utf-8") as fh:
+            for row in csv.reader(fh):
+                if len(row) >= 2 and row[0] != "file path":  # skip header / bad rows
+                    rows[row[0]] = row
+    for row in new_rows:
+        if len(row) >= 2:
+            rows[row[0]] = row
+    with open(output, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["file path", "llm output"])
+        writer.writerows(rows.values())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", help="folder containing the books (.txt, scanned recursively)")
@@ -408,7 +631,8 @@ def main():
                         help=f"max tokens per passage when a book is chunked "
                              f"(default: {DEFAULT_CHUNK_SIZE}; must stay below --num-ctx)")
     parser.add_argument("-n", "--limit", type=int, default=0,
-                        help="process at most N books, in sorted order (0 = all)")
+                        help="process at most N books not yet in the output CSV, "
+                             "in sorted order, taking the LAST N (0 = all)")
     parser.add_argument("--verbose", action="store_true",
                         help="print extra detail: per-call timing, token counts, raw replies")
     parser.add_argument("--no-prompt-cache", action="store_true",
@@ -417,6 +641,15 @@ def main():
     parser.add_argument("--timeout", type=int, default=600,
                         help="per-call timeout in seconds (default: 600)")
     args = parser.parse_args()
+
+    if args.limit < 0:
+        parser.error("--limit must be >= 0")
+    if args.chunk_size <= 0:
+        parser.error("--chunk-size must be > 0")
+    if args.num_ctx < 0:
+        parser.error("--num-ctx must be >= 0 (0 = auto-detect)")
+    if args.timeout <= 0:
+        parser.error("--timeout must be > 0")
 
     global VERBOSE, NO_PROMPT_CACHE, CALL_TIMEOUT
     VERBOSE = args.verbose
@@ -430,49 +663,69 @@ def main():
         parser.error(f"folder not found: {folder}")
 
     files = sorted(p for p in folder.rglob("*.txt") if p.is_file())
-    if args.limit:
-        files = files[-args.limit:]
     if not files:
         print(f"no .txt books found under {folder}", file=sys.stderr)
         sys.exit(1)
-    print(f"found {len(files)} book(s) under {folder}", file=sys.stderr)
+
+    output = Path(args.output)
+    # Parse the CSV if it already exists, so books processed in earlier runs
+    # are dropped BEFORE --limit is applied (previously-failed books are
+    # retried).  Otherwise -n N would re-pick the already-processed books and
+    # skip them all, instead of analyzing the next N unprocessed ones.
+    resume_set = already_done(output)
+    total_found = len(files)
+    already_processed = len(resume_set)
+    print(f"total books found: {total_found}", file=sys.stderr)
+    print(f"already processed (in {output}): {already_processed}", file=sys.stderr)
+    if resume_set:
+        kept = [p for p in files if str(p) not in resume_set]
+        if len(kept) != len(files):
+            print(f"skipping {len(files) - len(kept)} file(s) already processed "
+                  f"(found in {output})", file=sys.stderr)
+        files = kept
+    if args.limit:
+        files = files[-args.limit:]
+    if not files:
+        print(f"all books under {folder} already processed (see {output})",
+              file=sys.stderr)
+        sys.exit(0)
+    print(f"books to process this run: {len(files)}", file=sys.stderr)
 
     client = ollama.Client(timeout=args.timeout)
+    try:
+        client.list()  # fails fast if the server is down or unreachable
+    except Exception as exc:
+        print(f"  !! cannot reach ollama at {_ollama_base_url()}: {exc}",
+              file=sys.stderr)
+        sys.exit(1)
     context = detect_context_length(client, args.model, args.num_ctx)
     max_book_tokens = context - ANSWER_TOKEN_RESERVE
     print(f"model {args.model}: context window {context} tokens "
           f"(up to {max_book_tokens:,} tokens of book text per call)", file=sys.stderr)
 
-    output = Path(args.output)
-    # Parse the CSV if it already exists, so books processed in earlier runs
-    # are skipped automatically (previously-failed books are retried).
-    resume_set = already_done(output)
-    if resume_set:
-        print(f"skipping {len(resume_set)} file(s) already processed (found in {output})",
-              file=sys.stderr)
-
-    new_file = not output.exists()
+    new_file = not output.exists() or output.stat().st_size == 0
     out_fh = open(output, "a", newline="", encoding="utf-8")
     writer = csv.writer(out_fh)
     if new_file:
         writer.writerow(["file path", "llm output"])
 
-    processed = failed = skipped = 0
+    processed = failed = 0
     stopped_by_user = False
+    run_rows = []
     try:
         for i, path in enumerate(files, 1):
             raise_if_stop()
-            if str(path) in resume_set:  # CSV stores str(path), e.g. backslashes on Windows
-                skipped += 1
-                continue
             print(f"[{i}/{len(files)}] {path}", file=sys.stderr)
             book_t0 = time.monotonic()
             llm_output = ""
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
+                raw_len = len(text)
+                text = preprocess_text(text)
                 est_tokens = len(text) / CHARS_PER_TOKEN
                 if VERBOSE:
-                    print(f"     {len(text):,} chars read, "
+                    print(f"     {raw_len:,} chars read -> {len(text):,} chars "
+                          f"after preprocessing (empty lines and leading spaces removed), "
                           f"~{int(est_tokens):,} tokens estimated", file=sys.stderr)
                 if est_tokens <= max_book_tokens:
                     # Whole book fits in the context window: single shot.
@@ -489,9 +742,11 @@ def main():
                     for k, chunk in enumerate(chunks, 1):
                         raise_if_stop()
                         print(f"     passage {k}/{len(chunks)}", file=sys.stderr)
-                        summaries.append(summarize_chunk(client, args.model, chunk, context))
+                        chunk_summary = summarize_chunk(client, args.model, chunk, context)
+                        print_llm_output(f"passage {k}/{len(chunks)} summary", chunk_summary)
+                        summaries.append(chunk_summary)
                         if VERBOSE:
-                            print(f"        -> {len(summaries[-1].split())} words",
+                            print(f"        -> {len(chunk_summary.split())} words",
                                   file=sys.stderr)
                     raw = merge_summaries(client, args.model, summaries, context)
                     source_for_expand = "\n\n".join(summaries)
@@ -505,24 +760,34 @@ def main():
                     print(f"     book done in {time.monotonic() - book_t0:.1f}s", file=sys.stderr)
                 llm_output = raw
                 print_result(path, mode_note + raw)
-            except Exception as exc:
+            except (ValueError, OSError, httpx.HTTPError, ollama.ResponseError) as exc:
                 failed += 1
                 llm_output = f"[ERROR] {exc}"
                 print(f"  !! failed: {exc}", file=sys.stderr)
                 print_result(path, llm_output)
+            except Exception as exc:
+                # Unexpected bug: don't bury it in the CSV as a retryable failure.
+                print(f"  !! unexpected error for {path}:", file=sys.stderr)
+                traceback.print_exc()
+                raise
             writer.writerow([str(path), llm_output])
             out_fh.flush()
+            run_rows.append([str(path), llm_output])
             processed += 1
-    except StopRequested:
+    except (StopRequested, KeyboardInterrupt):
         stopped_by_user = True
     finally:
         out_fh.close()
+        # Rewrite the CSV deduplicated (last row per path wins): a book that
+        # failed then succeeded on a later run would otherwise accumulate
+        # stale [ERROR] rows.
+        _rewrite_csv(output, run_rows)
 
-    print(f"\ndone: {processed} processed, {skipped} skipped (already in CSV), {failed} failed "
+    print(f"\ndone: {processed} processed, {failed} failed "
           f"-> results in {output}", file=sys.stderr)
     if stopped_by_user:
-        print("stopped by user (ESC pressed); the current book was not recorded and will be "
-              "retried on the next run", file=sys.stderr)
+        print("stopped by user (ESC or Ctrl-C pressed); the current book was not "
+              "recorded and will be retried on the next run", file=sys.stderr)
     if failed:
         print("failed books have \"llm output\" starting with [ERROR]",
               file=sys.stderr)

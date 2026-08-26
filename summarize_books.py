@@ -15,6 +15,16 @@ Usage examples:
   python summarize_books.py "Africa"                 # all books
   python summarize_books.py "Africa" -n 5            # only 5 books
   python summarize_books.py "Africa" -n 5 --verbose  # show timing + raw replies
+  python summarize_books.py "Africa" --fast          # fast mode: one call per book
+
+Fast mode (--fast) trades depth for speed: each book is sent to the model in
+a SINGLE call, using only the start of the book (the first ~--chunk-size
+tokens, cut at a paragraph boundary).  The prompt asks for a French summary
+of at least 100 words (no upper limit and no score line), written as ONE
+paragraph.  The reply is checked for error-looking content, emptiness,
+insufficient length (below 100 words), or signs that the book text was echoed
+back (too many blank lines) and retried up to 3 times; the chunk/merge
+pipeline and the expansion step are skipped entirely.
 
 If the output CSV already exists, books already present in it (with a real
 reply, not "[ERROR]") are skipped automatically; re-running picks up where
@@ -70,7 +80,7 @@ ANSWER_TOKEN_RESERVE = 2500    # tokens reserved for the model's answer
 VERBOSE = False                # set by --verbose
 NO_PROMPT_CACHE = False        # set by --no-prompt-cache
 CALL_TIMEOUT = 600             # per-call timeout (set from --timeout)
-MAX_OUTPUT_TOKENS = 1200       # hard cap on reply length: stops runaway generations
+MAX_OUTPUT_TOKENS = 1500       # hard cap on reply length: stops runaway generations
 STOP_REQUESTED = False         # set by the ESC watcher thread
 
 
@@ -179,6 +189,29 @@ MERGE_CORRECTIVE_NOTE = (
     f"{MERGE_MIN_WORDS} mots, idéalement environ {SUMMARY_WORDS}. Développez chaque partie du "
     "livre en plusieurs paragraphes et terminez par une note de 1 à 10 sur une ligne séparée, "
     "par exemple : « Note : 8/10 ». N'utilisez pas de JSON."
+)
+
+# Fast-mode reply requirements: at least FAST_MIN_WORDS words (a real summary
+# cannot be a one-liner) and a single paragraph.  A reply that echoes the book
+# text back keeps the input's paragraph breaks, i.e. one empty line per
+# paragraph; more than FAST_MAX_EMPTY_LINES empty lines is almost certainly
+# the book text, not a summary.
+FAST_MIN_WORDS = 100
+FAST_MAX_EMPTY_LINES = 5
+
+FAST_SYSTEM_PROMPT = (
+    "Vous êtes un critique littéraire. On vous donne le début d'un livre. "
+    "Rédigez un résumé de CE livre en français, en vous basant sur ce début, "
+    f"d'au moins {FAST_MIN_WORDS} mots. "
+    "Rédigez votre réponse en UN SEUL paragraphe, sans ligne vide, et ne recopiez pas le texte "
+    "du livre. N'utilisez pas de JSON."
+)
+
+FAST_CORRECTIVE_NOTE = (
+    f" Votre réponse précédente était vide, trop courte (moins de {FAST_MIN_WORDS} mots), "
+    "ressemblait à une erreur, ou recopiait le texte du livre. Rédigez un résumé du livre "
+    f"en français, en vous basant sur le début fourni, d'au moins {FAST_MIN_WORDS} mots, en "
+    "UN SEUL paragraphe sans ligne vide. N'utilisez pas de JSON, ne recopiez pas le texte du livre."
 )
 
 # Lowercased substrings that unambiguously mark a model reply as an
@@ -480,6 +513,21 @@ def chunk_text(text, chunk_chars):
     return fixed
 
 
+def first_chunk(text, chunk_chars):
+    """Return the start of the text, at most chunk_chars chars long.
+
+    Cuts at the last paragraph break within the limit so the model does not
+    receive a sentence cut in half; falls back to a hard cut when there is
+    no paragraph break nearby.  Used by fast mode.
+    """
+    if len(text) <= chunk_chars:
+        return text
+    cut = text.rfind("\n\n", 0, chunk_chars)
+    if cut > 0:
+        return text[:cut]
+    return text[:chunk_chars]
+
+
 def build_chunk_message(chunk_text):
     return (
         "PASSAGE DU LIVRE DÉBUT\n"
@@ -540,6 +588,43 @@ def merge_summaries(client, model, summaries, context):
     )
     return _run_retries(client, model, user, context, "merge", MERGE_SYSTEM_PROMPT,
                         MERGE_CORRECTIVE_NOTE, _validate_merge, keep_best=True)
+
+
+def _validate_fast(raw):
+    if contains_error(raw):
+        report_bad_reply("fast", raw, "looks like an error")
+        return ("error", "fast summary looks like an error")
+    if not raw.strip():
+        report_bad_reply("fast", raw, "empty reply")
+        return ("error", "fast summary is empty")
+    words = len(raw.split())
+    if words < FAST_MIN_WORDS:
+        report_bad_reply("fast", raw, f"only {words} words (min {FAST_MIN_WORDS})")
+        return ("short", f"fast summary too short ({words} words)")
+    empty_lines = sum(1 for line in raw.splitlines() if not line.strip())
+    if empty_lines >= FAST_MAX_EMPTY_LINES:
+        report_bad_reply("fast", raw,
+                         f"{empty_lines} empty lines: looks like the book text echoed back")
+        return ("error", f"fast summary repeats the book text ({empty_lines} empty lines)")
+    return None
+
+
+def summarize_fast(client, model, text, context):
+    """Summarize a book in fast mode: one single call on the start of the book.
+
+    The reply must be at least FAST_MIN_WORDS words and a single paragraph,
+    with no score line; it is checked for error-looking content, emptiness,
+    insufficient length, and signs that the book text was echoed back (too
+    many blank lines), then retried up to 3 times.
+    """
+    user = (
+        "DÉBUT DU LIVRE\n"
+        f"{text}\n"
+        "FIN DU DÉBUT DU LIVRE\n\n"
+        "Résumez ce livre en français."
+    )
+    return _run_retries(client, model, user, context, "essai", FAST_SYSTEM_PROMPT,
+                        FAST_CORRECTIVE_NOTE, _validate_fast)
 
 
 BAD_REPLY_HEAD = 300           # chars of a rejected reply shown by default (full in --verbose)
@@ -628,8 +713,13 @@ def main():
                         help=f"context window in tokens (default: {DEFAULT_NUM_CTX}; "
                              "use 0 to auto-detect from the model)")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE,
-                        help=f"max tokens per passage when a book is chunked "
-                             f"(default: {DEFAULT_CHUNK_SIZE}; must stay below --num-ctx)")
+                        help=f"max tokens per passage when a book is chunked, or per "
+                             f"fast-mode call (default: {DEFAULT_CHUNK_SIZE}; must stay "
+                             "below --num-ctx)")
+    parser.add_argument("--fast", action="store_true",
+                        help="fast mode: one single call per book on the start of the "
+                             "book (the first ~--chunk-size tokens), summary of at least "
+                             "100 words, no upper limit, no score line")
     parser.add_argument("-n", "--limit", type=int, default=0,
                         help="process at most N books not yet in the output CSV, "
                              "in sorted order, taking the LAST N (0 = all)")
@@ -722,40 +812,53 @@ def main():
                 text = path.read_text(encoding="utf-8", errors="replace")
                 raw_len = len(text)
                 text = preprocess_text(text)
-                est_tokens = len(text) / CHARS_PER_TOKEN
-                if VERBOSE:
-                    print(f"     {raw_len:,} chars read -> {len(text):,} chars "
-                          f"after preprocessing (empty lines and leading spaces removed), "
-                          f"~{int(est_tokens):,} tokens estimated", file=sys.stderr)
-                if est_tokens <= max_book_tokens:
-                    # Whole book fits in the context window: single shot.
-                    raw = summarize_book(client, args.model, text, context)
-                    source_for_expand = text
-                    mode_note = ""
-                else:
-                    # Book too big: feed it in chunks, then merge the summaries.
+                if args.fast:
+                    # Fast mode: ONE call on the start of the book, no word-count
+                    # requirement, no score line, no chunk/merge pipeline.
                     chunk_chars = int(min(args.chunk_size, max_book_tokens) * CHARS_PER_TOKEN)
-                    chunks = chunk_text(text, chunk_chars)
-                    print(f"     book too big (~{int(est_tokens):,} tokens) -> "
-                          f"{len(chunks)} passages", file=sys.stderr)
-                    summaries = []
-                    for k, chunk in enumerate(chunks, 1):
-                        raise_if_stop()
-                        print(f"     passage {k}/{len(chunks)}", file=sys.stderr)
-                        chunk_summary = summarize_chunk(client, args.model, chunk, context)
-                        print_llm_output(f"passage {k}/{len(chunks)} summary", chunk_summary)
-                        summaries.append(chunk_summary)
-                        if VERBOSE:
-                            print(f"        -> {len(chunk_summary.split())} words",
-                                  file=sys.stderr)
-                    raw = merge_summaries(client, args.model, summaries, context)
-                    source_for_expand = "\n\n".join(summaries)
-                    mode_note = f"[CHUNKED: {len(chunks)} passages]\n"
-                if len(raw.split()) < MIN_SUMMARY_WORDS:
-                    print(f"     summary only {len(raw.split())} words -> asking for a longer one",
-                          file=sys.stderr)
-                    raw = expand_summary(client, args.model, source_for_expand, raw, context)
-                    print(f"     now {len(raw.split())} words", file=sys.stderr)
+                    fast_input = first_chunk(text, chunk_chars)
+                    est_tokens = len(fast_input) / CHARS_PER_TOKEN
+                    if VERBOSE:
+                        print(f"     {raw_len:,} chars read -> {len(text):,} chars after "
+                              f"preprocessing; fast mode sends the first {len(fast_input):,} "
+                              f"chars (~{int(est_tokens):,} tokens)", file=sys.stderr)
+                    raw = summarize_fast(client, args.model, fast_input, context)
+                    mode_note = "[FAST: first chunk only]\n"
+                else:
+                    est_tokens = len(text) / CHARS_PER_TOKEN
+                    if VERBOSE:
+                        print(f"     {raw_len:,} chars read -> {len(text):,} chars "
+                              f"after preprocessing (empty lines and leading spaces removed), "
+                              f"~{int(est_tokens):,} tokens estimated", file=sys.stderr)
+                    if est_tokens <= max_book_tokens:
+                        # Whole book fits in the context window: single shot.
+                        raw = summarize_book(client, args.model, text, context)
+                        source_for_expand = text
+                        mode_note = ""
+                    else:
+                        # Book too big: feed it in chunks, then merge the summaries.
+                        chunk_chars = int(min(args.chunk_size, max_book_tokens) * CHARS_PER_TOKEN)
+                        chunks = chunk_text(text, chunk_chars)
+                        print(f"     book too big (~{int(est_tokens):,} tokens) -> "
+                              f"{len(chunks)} passages", file=sys.stderr)
+                        summaries = []
+                        for k, chunk in enumerate(chunks, 1):
+                            raise_if_stop()
+                            print(f"     passage {k}/{len(chunks)}", file=sys.stderr)
+                            chunk_summary = summarize_chunk(client, args.model, chunk, context)
+                            print_llm_output(f"passage {k}/{len(chunks)} summary", chunk_summary)
+                            summaries.append(chunk_summary)
+                            if VERBOSE:
+                                print(f"        -> {len(chunk_summary.split())} words",
+                                      file=sys.stderr)
+                        raw = merge_summaries(client, args.model, summaries, context)
+                        source_for_expand = "\n\n".join(summaries)
+                        mode_note = f"[CHUNKED: {len(chunks)} passages]\n"
+                    if len(raw.split()) < MIN_SUMMARY_WORDS:
+                        print(f"     summary only {len(raw.split())} words -> asking for a longer one",
+                              file=sys.stderr)
+                        raw = expand_summary(client, args.model, source_for_expand, raw, context)
+                        print(f"     now {len(raw.split())} words", file=sys.stderr)
                 if VERBOSE:
                     print(f"     book done in {time.monotonic() - book_t0:.1f}s", file=sys.stderr)
                 llm_output = raw

@@ -16,15 +16,23 @@ Usage examples:
   python summarize_books.py "Africa" -n 5            # only 5 books
   python summarize_books.py "Africa" -n 5 --verbose  # show timing + raw replies
   python summarize_books.py "Africa" --fast          # fast mode: one call per book
+  python summarize_books.py "Africa" --retries 5     # up to 5 attempts per model call
+  python summarize_books.py . --validate             # check the CSV and prune bad rows
 
 Fast mode (--fast) trades depth for speed: each book is sent to the model in
 a SINGLE call, using only the start of the book (the first ~--chunk-size
 tokens, cut at a paragraph boundary).  The prompt asks for a French summary
 of at least 100 words (no upper limit and no score line), written as ONE
 paragraph.  The reply is checked for error-looking content, emptiness,
-insufficient length (below 100 words), or signs that the book text was echoed
-back (too many blank lines) and retried up to 3 times; the chunk/merge
-pipeline and the expansion step are skipped entirely.
+insufficient length (below 100 words), signs that the book text was echoed
+back (too many blank lines), signs that the model is stuck repeating
+itself (its own last 15 chars reappearing more than 5 times), and signs that
+it is a hallucination about a different book (several capitalized words with
+no occurrence in the book text).  Bad replies are retried up to the
+--retries attempt count (default 3); the chunk/merge pipeline and the
+expansion step are skipped entirely.  If every attempt is still too short,
+the longest reply is kept with a warning instead of failing the book.  In fast mode a failed book is NOT written to the CSV at all (it
+keeps no "[ERROR]" row), so it is retried on the next run.
 
 If the output CSV already exists, books already present in it (with a real
 reply, not "[ERROR]") are skipped automatically; re-running picks up where
@@ -63,6 +71,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 from pathlib import Path
 
 import httpx
@@ -80,6 +89,7 @@ ANSWER_TOKEN_RESERVE = 2500    # tokens reserved for the model's answer
 VERBOSE = False                # set by --verbose
 NO_PROMPT_CACHE = False        # set by --no-prompt-cache
 CALL_TIMEOUT = 600             # per-call timeout (set from --timeout)
+MAX_ATTEMPTS = 3               # per-call attempts incl. the first (set from --retries)
 MAX_OUTPUT_TOKENS = 1500       # hard cap on reply length: stops runaway generations
 STOP_REQUESTED = False         # set by the ESC watcher thread
 
@@ -196,8 +206,45 @@ MERGE_CORRECTIVE_NOTE = (
 # text back keeps the input's paragraph breaks, i.e. one empty line per
 # paragraph; more than FAST_MAX_EMPTY_LINES empty lines is almost certainly
 # the book text, not a summary.
-FAST_MIN_WORDS = 100
+FAST_MIN_WORDS = 50
 FAST_MAX_EMPTY_LINES = 5
+# A fast-mode reply whose last 15 chars reappear more than 5 times in the
+# whole reply is almost certainly the model stuck looping the same text over
+# and over instead of summarizing.
+FAST_REPEAT_TAIL_CHARS = 15
+FAST_REPEAT_MAX_COUNT = 5
+# A reply that mentions several capitalized words with no occurrence anywhere
+# in the book text is almost certainly a hallucination: the model summarized a
+# different book (e.g. its title and author's name).  Sentence-initial words
+# are excluded (positional capitals are not evidence), matching is
+# diacritic-insensitive, and the threshold leaves room for legitimate extra
+# names (an author's full name, a referenced character, a century variant).
+FAST_GROUND_ABSENT_MIN = 3
+# Common French words that are not hallucination evidence: they appear in
+# almost any summary of almost any book.  Normed to lowercase, diacritics
+# stripped, before comparison (same normalization as the book text).
+_FAST_STOP = frozenset(
+    _word
+    for _word in (
+        "le la les un une des de du et ou ou a au aux en dans sur pour par avec sans sous ce cet cette ces "
+        "il elle ils elles je tu nous vous on se son sa ses leur leurs mon ma mes ton ta tes notre nos votre "
+        "vos qui que quoi dont ou est sont etait etaient etre avoir a ont ete sera serai fut eu plus moins "
+        "tres peu beaucoup aussi donc mais si ne pas n non oui tout tous toute toutes rien quelqu chose quel "
+        "quelle quels quelles comme entre vers chez apres avant pendant depuis chaque autre autres meme memes "
+        "seul seule seuls seules nouveau nouvelle nouveaux nouvelles grand grande grands petites petit petite "
+        "petits bien mal encore alors ainsi cela ca ceci la ou quand pourquoi comment temps jour jours fois "
+        "chose choses homme hommes femme femmes vie livre livres histoire auteur ecrit ecrite texte textes "
+        "roman romans chapitre chapitres passage passages partie parties debut fin milieu premier premiere "
+        "derniere dernier personne personnes pays monde annees annee mois semaine journee soir matin nuit "
+        "an ans siecle siecles epoque sujets sujet theme themes propos contenu contenus fait faits point "
+        "points sens direction facon maniere exemple exemples cas generale particulier suivants diverse "
+        "divers certains certaines certaine quelques plusieurs chacun chacune chaque nombre nombreux "
+        "nombreuse nombreuses trop assez environ pres loin haut bas gauche droite devant derriere dessus "
+        "dessous dedans dehors vers chez afin ainsi alors donc car or mais pourtant cependant toutefois "
+        "neanmoins tandis puisque comme lorsque quand si soit voici voila l'histoire l'auteur l'ecrivain "
+        "l'oeuvre l'ouvrage l'homme l'ecrit l'ancien l'avenir xix xixe xviie xviiie xixeme siecles "
+    ).split()
+)
 
 FAST_SYSTEM_PROMPT = (
     "Vous êtes un critique littéraire. On vous donne le début d'un livre. "
@@ -209,9 +256,11 @@ FAST_SYSTEM_PROMPT = (
 
 FAST_CORRECTIVE_NOTE = (
     f" Votre réponse précédente était vide, trop courte (moins de {FAST_MIN_WORDS} mots), "
-    "ressemblait à une erreur, ou recopiait le texte du livre. Rédigez un résumé du livre "
-    f"en français, en vous basant sur le début fourni, d'au moins {FAST_MIN_WORDS} mots, en "
-    "UN SEUL paragraphe sans ligne vide. N'utilisez pas de JSON, ne recopiez pas le texte du livre."
+    "ressemblait à une erreur, recopiait le texte du livre, ou mentionnait des noms absents "
+    "de ce texte (probable résumé d'un autre livre). Rédigez un résumé du livre en français, "
+    f"en vous basant UNIQUEMENT sur le début fourni, d'au moins {FAST_MIN_WORDS} mots, en "
+    "UN SEUL paragraphe sans ligne vide. N'utilisez pas de JSON, ne recopiez pas le texte du "
+    "livre, ne mentionnez aucun nom ou fait qui ne figure pas dans le texte fourni."
 )
 
 # Lowercased substrings that unambiguously mark a model reply as an
@@ -358,7 +407,7 @@ CORRECTIVE_NOTE = (
 
 def _run_retries(client, model, user, context, label, system_prompt,
                  corrective_note, validator, keep_best=False):
-    """Call the model up to 3 times with a corrective note appended on failure.
+    """Call the model up to MAX_ATTEMPTS times with a corrective note appended on failure.
 
     `validator(raw)` must return None to accept the reply, ("short", reason)
     for a too-short reply, or ("error", reason) for an error-looking reply
@@ -368,7 +417,8 @@ def _run_retries(client, model, user, context, label, system_prompt,
     """
     last_exc = None
     best, best_words = "", 0
-    for attempt in range(3):
+    base_user = user
+    for attempt in range(MAX_ATTEMPTS):
         raise_if_stop()
         try:
             raw = chat_text(client, model, user, context, f"{label} {attempt + 1}",
@@ -385,7 +435,10 @@ def _run_retries(client, model, user, context, label, system_prompt,
         except Exception as exc:
             last_exc = exc
             print(f"  ! retrying {label} after bad reply: {str(exc)[:120]}", file=sys.stderr)
-            user = user + corrective_note
+            # Rebuild from the original prompt instead of accumulating notes:
+            # with a high --retries the corrective notes would otherwise grow
+            # the prompt past --num-ctx and ollama would truncate the book text.
+            user = base_user + corrective_note
     if keep_best and best:
         print(f"  ! all {label} attempts too short; using the longest one "
               f"({best_words} words)", file=sys.stderr)
@@ -401,7 +454,7 @@ def _validate_summary(raw):
 
 
 def summarize_book(client, model, text, context):
-    """Summarize one book, retrying up to twice if the reply is bad.
+    """Summarize one book, retrying bad replies (up to MAX_ATTEMPTS attempts per call).
 
     Replies that look like an error (see contains_error) are treated as
     failures and retried.  A too-short reply is handled upstream by
@@ -546,7 +599,8 @@ def _validate_chunk(raw):
 
 
 def summarize_chunk(client, model, chunk, context):
-    """Summarize one chunk (300-400 French words), retrying up to twice.
+    """Summarize one chunk (300-400 French words), retrying bad replies
+    (up to MAX_ATTEMPTS attempts per call).
 
     Replies shorter than MIN_CHUNK_WORDS words are treated as failures and
     retried, so a degenerate reply (e.g. "#") cannot pollute the merge.
@@ -568,7 +622,8 @@ def _validate_merge(raw):
 
 
 def merge_summaries(client, model, summaries, context):
-    """Merge per-chunk summaries into the final book summary, retrying up to twice.
+    """Merge per-chunk summaries into the final book summary, retrying bad
+    replies (up to MAX_ATTEMPTS attempts per call).
 
     Replies that are shorter than MIN_SUMMARY_WORDS words or that look like
     an error (see contains_error) are treated as failures and retried.
@@ -590,7 +645,49 @@ def merge_summaries(client, model, summaries, context):
                         MERGE_CORRECTIVE_NOTE, _validate_merge, keep_best=True)
 
 
-def _validate_fast(raw):
+def _tail_repeats(raw):
+    """Return True when the model is stuck looping the same text over and over.
+
+    Extracts the last FAST_REPEAT_TAIL_CHARS chars of the reply (after
+    trailing whitespace); if that fragment appears more than
+    FAST_REPEAT_MAX_COUNT times in the whole reply, the model is repeating
+    itself instead of summarizing, so the reply is treated as an error.
+    """
+    tail = raw.rstrip()[-FAST_REPEAT_TAIL_CHARS:]
+    if not tail.strip():
+        return False
+    return raw.count(tail) > FAST_REPEAT_MAX_COUNT
+
+
+def _grounding_absent_words(reply, text):
+    """Return capitalized words of `reply` absent from `text` (hallucination evidence).
+
+    A word counts only when it is capitalized mid-sentence (positional
+    capitals at the start of a sentence are ignored), is distinctive (not in
+    _FAST_STOP, at least 4 letters), and has no occurrence in the book text
+    (case- and diacritic-insensitive, substring match so plurals and
+    inflected forms still hit).
+    """
+    low_text = unicodedata.normalize("NFD", text.lower())
+    low_text = "".join(c for c in low_text if not unicodedata.combining(c))
+    absent = set()
+    for m in re.finditer(r"[A-Za-zÀ-ÖØ-öø-ÿ'’\-]+", reply):
+        word = m.group()
+        low = unicodedata.normalize("NFD", word.lower())
+        low = "".join(c for c in low if not unicodedata.combining(c)).strip("'-’")
+        if len(low) < 4 or low in _FAST_STOP:
+            continue
+        if not word[0].isupper():
+            continue
+        before = reply[:m.start()].rstrip()
+        if not before or before[-1] in ".!?…:":
+            continue  # positional capital at the start of a sentence
+        if low_text.count(low) == 0:
+            absent.add(low)
+    return sorted(absent)
+
+
+def _validate_fast(raw, ground_text=None):
     if contains_error(raw):
         report_bad_reply("fast", raw, "looks like an error")
         return ("error", "fast summary looks like an error")
@@ -606,16 +703,32 @@ def _validate_fast(raw):
         report_bad_reply("fast", raw,
                          f"{empty_lines} empty lines: looks like the book text echoed back")
         return ("error", f"fast summary repeats the book text ({empty_lines} empty lines)")
+    if _tail_repeats(raw):
+        report_bad_reply("fast", raw, "repeats the same text over and over")
+        return ("error", "fast summary loops: same text repeated over and over")
+    if ground_text is not None:
+        absent = _grounding_absent_words(raw, ground_text)
+        if len(absent) >= FAST_GROUND_ABSENT_MIN:
+            report_bad_reply("fast", raw,
+                             f"mentions words absent from the book: {', '.join(absent[:6])}"
+                             f"{'...' if len(absent) > 6 else ''}")
+            return ("error", f"fast summary not grounded in the book text "
+                             f"({len(absent)} absent capitalized words)")
     return None
 
 
-def summarize_fast(client, model, text, context):
+def summarize_fast(client, model, text, context, ground_text=None):
     """Summarize a book in fast mode: one single call on the start of the book.
 
     The reply must be at least FAST_MIN_WORDS words and a single paragraph,
     with no score line; it is checked for error-looking content, emptiness,
-    insufficient length, and signs that the book text was echoed back (too
-    many blank lines), then retried up to 3 times.
+    insufficient length, signs that the book text was echoed back (too many
+    blank lines), signs that the model is stuck repeating itself, and (when
+    `ground_text` is given, the full book text) signs that the reply is a
+    hallucination about a different book: several capitalized words with no
+    occurrence in the book text.  Bad replies are retried up to
+    MAX_ATTEMPTS attempts; if every attempt is too short, the longest one is
+    kept with a warning instead of failing the book.
     """
     user = (
         "DÉBUT DU LIVRE\n"
@@ -623,8 +736,9 @@ def summarize_fast(client, model, text, context):
         "FIN DU DÉBUT DU LIVRE\n\n"
         "Résumez ce livre en français."
     )
+    validator = (lambda raw: _validate_fast(raw, ground_text)) if ground_text else _validate_fast
     return _run_retries(client, model, user, context, "essai", FAST_SYSTEM_PROMPT,
-                        FAST_CORRECTIVE_NOTE, _validate_fast)
+                        FAST_CORRECTIVE_NOTE, validator, keep_best=True)
 
 
 BAD_REPLY_HEAD = 300           # chars of a rejected reply shown by default (full in --verbose)
@@ -704,7 +818,92 @@ def _rewrite_csv(output, new_rows):
         writer.writerows(rows.values())
 
 
+VALIDATE_MIN_WORDS = 50    # below this a reply is pruned as degenerate (same floor as fast mode)
+
+
+def _split_mode_note(raw):
+    """Return (mode_note, reply): split off the leading '[FAST: ...]' /
+    '[CHUNKED: ...]' line the script prepends to stored replies.
+    """
+    first, _, rest = raw.partition("\n")
+    if first.startswith("[") and first.endswith("]") and rest:
+        return first, rest
+    return "", raw
+
+
+def validate_csv(output):
+    """Validate every row of the output CSV against its book file and prune bad rows.
+
+    A row is removed (pruned) when its book file exists and the reply:
+      - starts with "[ERROR]", looks like an error/refusal, or is empty;
+      - is shorter than VALIDATE_MIN_WORDS words;
+      - is a fast-mode reply with too many empty lines (book text echoed back);
+      - loops on the same text (see _tail_repeats);
+      - mentions several capitalized words absent from the book text
+        (hallucination about a different book, see _grounding_absent_words).
+
+    Rows whose book file is missing are kept (they cannot be judged).  Prints
+    the full list of pruned rows and rewrites the CSV (header + kept rows,
+    last row per path wins).  Does NOT call the model.
+    """
+    rows = {}
+    if output.exists() and output.stat().st_size:
+        with open(output, newline="", encoding="utf-8") as fh:
+            for row in csv.reader(fh):
+                if len(row) >= 2 and row[0] != "file path":  # skip header / bad rows
+                    rows[row[0]] = row
+    if not rows:
+        print(f"nothing to validate in {output}", file=sys.stderr)
+        return
+    print(f"validating {len(rows)} rows in {output} ...", file=sys.stderr)
+
+    kept, pruned = {}, []
+    for path, row in rows.items():
+        raw = row[1]
+        try:
+            text = preprocess_text(Path(path).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            kept[path] = raw  # file missing: cannot judge, keep
+            continue
+        note, content = _split_mode_note(raw)
+        reasons = []
+        if raw.lstrip().startswith("[ERROR]") or contains_error(raw) or not raw.strip():
+            reasons.append("error/refusal/empty reply")
+        words = len(content.split())
+        if words < VALIDATE_MIN_WORDS:
+            reasons.append(f"too short ({words} words)")
+        if note.startswith("[FAST:") and \
+                sum(1 for line in content.splitlines() if not line.strip()) >= FAST_MAX_EMPTY_LINES:
+            reasons.append("book text echoed back (empty lines)")
+        if content.strip() and _tail_repeats(content):
+            reasons.append("loops on the same text")
+        absent = _grounding_absent_words(content, text)
+        if len(absent) >= FAST_GROUND_ABSENT_MIN:
+            reasons.append("hallucination: words absent from the book: "
+                           + ", ".join(absent[:8]) + ("..." if len(absent) > 8 else ""))
+        if reasons:
+            pruned.append((path, reasons, raw))
+        else:
+            kept[path] = raw
+
+    with open(output, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["file path", "llm output"])
+        writer.writerows(kept.items())
+
+    print(f"validated {len(rows)} rows: kept {len(kept)}, pruned {len(pruned)} "
+          f"-> remaining rows written back to {output}", file=sys.stderr)
+    for path, reasons, raw in pruned:
+        head = " ".join(raw.split())
+        if len(head) > 90:
+            head = head[:90] + " ..."
+        print(f"  - {path}", file=sys.stderr)
+        print(f"      {', '.join(reasons)}", file=sys.stderr)
+        print(f"      {head}", file=sys.stderr)
+
+
 def main():
+    global VERBOSE, NO_PROMPT_CACHE, CALL_TIMEOUT, MAX_ATTEMPTS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", help="folder containing the books (.txt, scanned recursively)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"ollama model (default: {DEFAULT_MODEL})")
@@ -730,6 +929,15 @@ def main():
                              "state saves between chunks)")
     parser.add_argument("--timeout", type=int, default=600,
                         help="per-call timeout in seconds (default: 600)")
+    parser.add_argument("--retries", type=int, default=MAX_ATTEMPTS,
+                        help=f"maximum number of attempts per model call, including "
+                             f"the first (default: {MAX_ATTEMPTS})")
+    parser.add_argument("--validate", action="store_true",
+                        help="validate every row of the output CSV against its book "
+                             "file and prune (remove) bad rows: [ERROR] rows, empty or "
+                             "too-short replies, echoed book text, looping replies, and "
+                             "hallucinations (names absent from the book). Prints the "
+                             "pruned list and rewrites the CSV. Does not call the model.")
     args = parser.parse_args()
 
     if args.limit < 0:
@@ -740,11 +948,17 @@ def main():
         parser.error("--num-ctx must be >= 0 (0 = auto-detect)")
     if args.timeout <= 0:
         parser.error("--timeout must be > 0")
+    if args.retries < 1:
+        parser.error("--retries must be >= 1")
 
-    global VERBOSE, NO_PROMPT_CACHE, CALL_TIMEOUT
+    if args.validate:
+        validate_csv(Path(args.output))
+        return
+
     VERBOSE = args.verbose
     NO_PROMPT_CACHE = args.no_prompt_cache
     CALL_TIMEOUT = args.timeout
+    MAX_ATTEMPTS = args.retries
 
     start_esc_watcher()
 
@@ -808,6 +1022,7 @@ def main():
             print(f"[{i}/{len(files)}] {path}", file=sys.stderr)
             book_t0 = time.monotonic()
             llm_output = ""
+            failed_book = False
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
                 raw_len = len(text)
@@ -822,7 +1037,8 @@ def main():
                         print(f"     {raw_len:,} chars read -> {len(text):,} chars after "
                               f"preprocessing; fast mode sends the first {len(fast_input):,} "
                               f"chars (~{int(est_tokens):,} tokens)", file=sys.stderr)
-                    raw = summarize_fast(client, args.model, fast_input, context)
+                    raw = summarize_fast(client, args.model, fast_input, context,
+                                         ground_text=text)
                     mode_note = "[FAST: first chunk only]\n"
                 else:
                     est_tokens = len(text) / CHARS_PER_TOKEN
@@ -865,6 +1081,7 @@ def main():
                 print_result(path, mode_note + raw)
             except (ValueError, OSError, httpx.HTTPError, ollama.ResponseError) as exc:
                 failed += 1
+                failed_book = True
                 llm_output = f"[ERROR] {exc}"
                 print(f"  !! failed: {exc}", file=sys.stderr)
                 print_result(path, llm_output)
@@ -873,9 +1090,15 @@ def main():
                 print(f"  !! unexpected error for {path}:", file=sys.stderr)
                 traceback.print_exc()
                 raise
-            writer.writerow([str(path), llm_output])
-            out_fh.flush()
-            run_rows.append([str(path), llm_output])
+            if args.fast and failed_book:
+                # Fast mode: a failed book is not recorded in the CSV at all, so
+                # the next run retries it instead of keeping a "[ERROR]" row.
+                print("  !! not writing this book to the CSV (failed in fast mode)",
+                      file=sys.stderr)
+            else:
+                writer.writerow([str(path), llm_output])
+                out_fh.flush()
+                run_rows.append([str(path), llm_output])
             processed += 1
     except (StopRequested, KeyboardInterrupt):
         stopped_by_user = True

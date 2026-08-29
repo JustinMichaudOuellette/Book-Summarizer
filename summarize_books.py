@@ -47,6 +47,14 @@ recorded and will be retried on the next run.
 Each result is printed on screen AND appended to the CSV.  For chunked
 books, every passage summary is also shown in full on screen, followed by
 the merged final summary.
+In every mode each reply is validated BEFORE it is stored: error-looking,
+empty, too-short, and hallucinated replies (several capitalized words absent
+from the book text) are rejected and retried, so bad entries are not written
+to the CSV.  Run with --validate to re-check existing rows and prune the bad
+ones.  A rejected reply is retried up to --retries times: the first retry
+re-asks the identical prompt (a true rollback, no feedback about the
+failure), later retries append a corrective note, and the sampling
+temperature rises with each attempt so the re-asks actually differ.
 CSV columns: file path, llm output (the model's full plain-text reply).
 
 The prompt sent to the model is written in French and asks for a ~500-word
@@ -91,6 +99,9 @@ NO_PROMPT_CACHE = False        # set by --no-prompt-cache
 CALL_TIMEOUT = 600             # per-call timeout (set from --timeout)
 MAX_ATTEMPTS = 3               # per-call attempts incl. the first (set from --retries)
 MAX_OUTPUT_TOKENS = 1500       # hard cap on reply length: stops runaway generations
+RETRY_TEMPERATURE_START = 0.3  # sampling temperature for the first attempt
+RETRY_TEMPERATURE_STEP = 0.2   # added per retry so re-asks actually differ
+RETRY_TEMPERATURE_MAX = 0.8    # cap: beyond this sampling gets too noisy
 STOP_REQUESTED = False         # set by the ESC watcher thread
 
 
@@ -190,7 +201,7 @@ MERGE_SYSTEM_PROMPT = (
 CHUNK_CORRECTIVE_NOTE = (
     " Votre réponse précédente était vide ou trop courte. Rédigez un résumé de CE passage en "
     f"français, de {CHUNK_WORDS_MIN} à {CHUNK_WORDS_MAX} mots. N'utilisez pas de JSON, ne citez "
-    "pas le texte du passage."
+    "pas le texte du passage, ne mentionnez aucun nom ou fait absent de ce passage."
 )
 
 MERGE_CORRECTIVE_NOTE = (
@@ -198,7 +209,8 @@ MERGE_CORRECTIVE_NOTE = (
     f"Rédigez un résumé final du livre ENTIER beaucoup plus long en français : au moins "
     f"{MERGE_MIN_WORDS} mots, idéalement environ {SUMMARY_WORDS}. Développez chaque partie du "
     "livre en plusieurs paragraphes et terminez par une note de 1 à 10 sur une ligne séparée, "
-    "par exemple : « Note : 8/10 ». N'utilisez pas de JSON."
+    "par exemple : « Note : 8/10 ». N'utilisez pas de JSON, ne mentionnez aucun nom ou fait "
+    "absent du texte fourni."
 )
 
 # Fast-mode reply requirements: at least FAST_MIN_WORDS words (a real summary
@@ -219,11 +231,12 @@ FAST_REPEAT_MAX_COUNT = 5
 # are excluded (positional capitals are not evidence), matching is
 # diacritic-insensitive, and the threshold leaves room for legitimate extra
 # names (an author's full name, a referenced character, a century variant).
-FAST_GROUND_ABSENT_MIN = 3
+# Shared by the fast-mode validator, the full-mode validators, and --validate.
+GROUND_ABSENT_MIN = 3
 # Common French words that are not hallucination evidence: they appear in
 # almost any summary of almost any book.  Normed to lowercase, diacritics
 # stripped, before comparison (same normalization as the book text).
-_FAST_STOP = frozenset(
+_GROUND_STOP = frozenset(
     _word
     for _word in (
         "le la les un une des de du et ou ou a au aux en dans sur pour par avec sans sous ce cet cette ces "
@@ -323,7 +336,8 @@ def _ollama_base_url():
     return os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 
 
-def raw_chat(client, model, system_prompt, user_content, context, timeout):
+def raw_chat(client, model, system_prompt, user_content, context, timeout,
+             temperature=RETRY_TEMPERATURE_START):
     """Call /api/chat directly with cache_prompt=false.
 
     Ollama's automatic prompt cache saves the full KV state of every request
@@ -340,7 +354,7 @@ def raw_chat(client, model, system_prompt, user_content, context, timeout):
         ],
         "stream": False,
         "cache_prompt": False,
-        "options": {"temperature": 0.3, "num_ctx": context,
+        "options": {"temperature": temperature, "num_ctx": context,
                     "num_predict": MAX_OUTPUT_TOKENS},
     }
     resp = httpx.post(base + "/api/chat", json=payload, timeout=timeout)
@@ -348,7 +362,8 @@ def raw_chat(client, model, system_prompt, user_content, context, timeout):
     return resp.json()["message"]["content"]
 
 
-def chat_text(client, model, user_content, context, label, system_prompt=SYSTEM_PROMPT):
+def chat_text(client, model, user_content, context, label, system_prompt=SYSTEM_PROMPT,
+              temperature=RETRY_TEMPERATURE_START):
     """One chat call: system = task instructions, user = content.
 
     Returns the raw reply text.  Runs the request in a daemon thread so the
@@ -365,7 +380,8 @@ def chat_text(client, model, user_content, context, label, system_prompt=SYSTEM_
         try:
             if NO_PROMPT_CACHE:
                 result["raw"] = raw_chat(client, model, system_prompt,
-                                         user_content, context, CALL_TIMEOUT)
+                                         user_content, context, CALL_TIMEOUT,
+                                         temperature=temperature)
             else:
                 response = client.chat(
                     model=model,
@@ -373,7 +389,7 @@ def chat_text(client, model, user_content, context, label, system_prompt=SYSTEM_
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_content},
                     ],
-                    options={"temperature": 0.3, "num_ctx": context,
+                    options={"temperature": temperature, "num_ctx": context,
                              "num_predict": MAX_OUTPUT_TOKENS},
                 )
                 result["raw"] = response.message.content
@@ -401,13 +417,22 @@ def chat_text(client, model, user_content, context, label, system_prompt=SYSTEM_
 CORRECTIVE_NOTE = (
     " Votre réponse précédente était vide ou trop courte. Rédigez un résumé détaillé "
     f"d'environ {SUMMARY_WORDS} mots (au moins 450) en français, puis terminez par une note "
-    "de 1 à 10 sur une ligne séparée, par exemple : « Note : 8/10 ». N'utilisez pas de JSON."
+    "de 1 à 10 sur une ligne séparée, par exemple : « Note : 8/10 ». N'utilisez pas de JSON, "
+    "ne mentionnez aucun nom ou fait absent du texte fourni."
 )
 
 
 def _run_retries(client, model, user, context, label, system_prompt,
                  corrective_note, validator, keep_best=False):
-    """Call the model up to MAX_ATTEMPTS times with a corrective note appended on failure.
+    """Call the model up to MAX_ATTEMPTS times; re-asks vary prompt and sampling.
+
+    Retry strategy: the first retry (attempt 2) re-asks the IDENTICAL original
+    prompt - a true rollback, the model sees no trace of the failure, which
+    avoids the apology/refusal spiral (an observed failure mode).  From the
+    third call onward a corrective note is appended to guide the model.  The
+    prompt is always rebuilt from the original, so it never grows.  Sampling
+    temperature rises with each attempt (RETRY_TEMPERATURE_START up to
+    RETRY_TEMPERATURE_MAX) so the re-asks actually differ.
 
     `validator(raw)` must return None to accept the reply, ("short", reason)
     for a too-short reply, or ("error", reason) for an error-looking reply
@@ -420,9 +445,11 @@ def _run_retries(client, model, user, context, label, system_prompt,
     base_user = user
     for attempt in range(MAX_ATTEMPTS):
         raise_if_stop()
+        temperature = min(RETRY_TEMPERATURE_START + RETRY_TEMPERATURE_STEP * attempt,
+                          RETRY_TEMPERATURE_MAX)
         try:
             raw = chat_text(client, model, user, context, f"{label} {attempt + 1}",
-                            system_prompt=system_prompt)
+                            system_prompt=system_prompt, temperature=temperature)
             verdict = validator(raw)
             if verdict is None:
                 return raw
@@ -435,10 +462,10 @@ def _run_retries(client, model, user, context, label, system_prompt,
         except Exception as exc:
             last_exc = exc
             print(f"  ! retrying {label} after bad reply: {str(exc)[:120]}", file=sys.stderr)
-            # Rebuild from the original prompt instead of accumulating notes:
-            # with a high --retries the corrective notes would otherwise grow
-            # the prompt past --num-ctx and ollama would truncate the book text.
-            user = base_user + corrective_note
+            # First retry = rollback (identical prompt); corrective note only
+            # from the third call onward.  Always rebuilt from the original
+            # prompt, so the retries never grow the prompt past --num-ctx.
+            user = base_user + (corrective_note if attempt >= 1 else "")
     if keep_best and best:
         print(f"  ! all {label} attempts too short; using the longest one "
               f"({best_words} words)", file=sys.stderr)
@@ -446,26 +473,36 @@ def _run_retries(client, model, user, context, label, system_prompt,
     raise last_exc
 
 
-def _validate_summary(raw):
+def _validate_summary(raw, ground_text=None):
     if contains_error(raw):
         report_bad_reply("summary", raw, "looks like an error")
         return ("error", "summary looks like an error")
+    if ground_text is not None:
+        absent = _grounding_absent_words(raw, ground_text)
+        if len(absent) >= GROUND_ABSENT_MIN:
+            report_bad_reply("summary", raw,
+                             f"mentions words absent from the book: {', '.join(absent[:6])}"
+                             f"{'...' if len(absent) > 6 else ''}")
+            return ("error", f"summary not grounded in the book text "
+                             f"({len(absent)} absent capitalized words)")
     return None
 
 
 def summarize_book(client, model, text, context):
     """Summarize one book, retrying bad replies (up to MAX_ATTEMPTS attempts per call).
 
-    Replies that look like an error (see contains_error) are treated as
-    failures and retried.  A too-short reply is handled upstream by
-    expand_summary, so it is not checked here.
+    Replies that look like an error (see contains_error) or that mention
+    several capitalized words absent from the book text (hallucination about
+    a different book) are treated as failures and retried.  A too-short reply
+    is handled upstream by expand_summary, so it is not checked here.
     """
     user = build_user_message(text)
+    validator = lambda raw: _validate_summary(raw, text)
     return _run_retries(client, model, user, context, "attempt", SYSTEM_PROMPT,
-                        CORRECTIVE_NOTE, _validate_summary)
+                        CORRECTIVE_NOTE, validator)
 
 
-def _validate_expand(raw):
+def _validate_expand(raw, ground_text=None):
     if contains_error(raw):
         report_bad_reply("expansion", raw, "looks like an error")
         return ("error", "expanded summary looks like an error")
@@ -473,18 +510,28 @@ def _validate_expand(raw):
     if words < MIN_SUMMARY_WORDS:
         report_bad_reply("expansion", raw, f"only {words} words")
         return ("short", f"expanded summary too short ({words} words)")
+    if ground_text is not None:
+        absent = _grounding_absent_words(raw, ground_text)
+        if len(absent) >= GROUND_ABSENT_MIN:
+            report_bad_reply("expansion", raw,
+                             f"mentions words absent from the book: {', '.join(absent[:6])}"
+                             f"{'...' if len(absent) > 6 else ''}")
+            return ("error", f"expanded summary not grounded in the book text "
+                             f"({len(absent)} absent capitalized words)")
     return None
 
 
-def expand_summary(client, model, source, summary, context):
+def expand_summary(client, model, source, summary, context, ground_text=None):
     """Ask for a longer summary when the first one is well under 500 words.
 
     `source` is the full book text (single-shot) or the joined chunk
-    summaries (chunked book).  Replies that are shorter than
-    MIN_SUMMARY_WORDS words or that look like an error (see contains_error)
-    are treated as failures and retried.  If every attempt is still too
-    short, the longest one is returned with a warning instead of failing
-    the book; error-looking replies always raise.
+    summaries (chunked book); `ground_text` is the full book text used to
+    reject hallucinations.  Replies that are shorter than MIN_SUMMARY_WORDS
+    words, that look like an error (see contains_error), or that mention
+    several capitalized words absent from the book text are treated as
+    failures and retried.  If every attempt is still too short, the longest
+    one is returned with a warning instead of failing the book; error-looking
+    replies always raise.
     """
     user = (
         "Voici à nouveau le contenu du livre.\nCONTENU DU LIVRE DÉBUT\n"
@@ -494,8 +541,9 @@ def expand_summary(client, model, source, summary, context):
         "résumé beaucoup plus détaillé de CE livre, en français, et terminez par la note de 1 à 10 "
         "sur une ligne séparée (par exemple : « Note : 8/10 »)."
     )
+    validator = (lambda raw: _validate_expand(raw, ground_text)) if ground_text else _validate_expand
     return _run_retries(client, model, user, context, "expansion", SYSTEM_PROMPT,
-                        CORRECTIVE_NOTE, _validate_expand, keep_best=True)
+                        CORRECTIVE_NOTE, validator, keep_best=True)
 
 
 def chunk_text(text, chunk_chars):
@@ -590,27 +638,38 @@ def build_chunk_message(chunk_text):
     )
 
 
-def _validate_chunk(raw):
+def _validate_chunk(raw, ground_text=None):
     words = len(raw.split())
     if words < MIN_CHUNK_WORDS:
         report_bad_reply("chunk", raw, f"only {words} words")
         return ("error", f"chunk summary too short ({words} words)")
+    if ground_text is not None:
+        absent = _grounding_absent_words(raw, ground_text)
+        if len(absent) >= GROUND_ABSENT_MIN:
+            report_bad_reply("chunk", raw,
+                             f"mentions words absent from the book: {', '.join(absent[:6])}"
+                             f"{'...' if len(absent) > 6 else ''}")
+            return ("error", f"chunk summary not grounded in the book text "
+                             f"({len(absent)} absent capitalized words)")
     return None
 
 
-def summarize_chunk(client, model, chunk, context):
+def summarize_chunk(client, model, chunk, context, ground_text=None):
     """Summarize one chunk (300-400 French words), retrying bad replies
     (up to MAX_ATTEMPTS attempts per call).
 
     Replies shorter than MIN_CHUNK_WORDS words are treated as failures and
-    retried, so a degenerate reply (e.g. "#") cannot pollute the merge.
+    retried, so a degenerate reply (e.g. "#") cannot pollute the merge; when
+    `ground_text` (the full book text) is given, replies that mention several
+    capitalized words absent from the book are also retried (hallucination).
     """
     user = build_chunk_message(chunk)
+    validator = (lambda raw: _validate_chunk(raw, ground_text)) if ground_text else _validate_chunk
     return _run_retries(client, model, user, context, "essai", CHUNK_SYSTEM_PROMPT,
-                        CHUNK_CORRECTIVE_NOTE, _validate_chunk)
+                        CHUNK_CORRECTIVE_NOTE, validator)
 
 
-def _validate_merge(raw):
+def _validate_merge(raw, ground_text=None):
     if contains_error(raw):
         report_bad_reply("merge", raw, "looks like an error")
         return ("error", "merge summary looks like an error")
@@ -618,18 +677,28 @@ def _validate_merge(raw):
     if words < MIN_SUMMARY_WORDS:
         report_bad_reply("merge", raw, f"only {words} words")
         return ("short", f"merge summary too short ({words} words)")
+    if ground_text is not None:
+        absent = _grounding_absent_words(raw, ground_text)
+        if len(absent) >= GROUND_ABSENT_MIN:
+            report_bad_reply("merge", raw,
+                             f"mentions words absent from the book: {', '.join(absent[:6])}"
+                             f"{'...' if len(absent) > 6 else ''}")
+            return ("error", f"merge summary not grounded in the book text "
+                             f"({len(absent)} absent capitalized words)")
     return None
 
 
-def merge_summaries(client, model, summaries, context):
+def merge_summaries(client, model, summaries, context, ground_text=None):
     """Merge per-chunk summaries into the final book summary, retrying bad
     replies (up to MAX_ATTEMPTS attempts per call).
 
-    Replies that are shorter than MIN_SUMMARY_WORDS words or that look like
-    an error (see contains_error) are treated as failures and retried.
-    If every attempt is still too short, the longest one is returned with a
-    warning instead of failing the book (main() then gives expand_summary
-    one more chance); error-looking replies always raise.
+    Replies that are shorter than MIN_SUMMARY_WORDS words, that look like an
+    error (see contains_error), or that (when `ground_text`, the full book
+    text, is given) mention several capitalized words absent from the book
+    are treated as failures and retried.  If every attempt is still too
+    short, the longest one is returned with a warning instead of failing the
+    book (main() then gives expand_summary one more chance); error-looking
+    replies always raise.
     """
     body = "\n\n".join(f"- {s}" for s in summaries)
     user = (
@@ -641,8 +710,9 @@ def merge_summaries(client, model, summaries, context):
         "comporter plusieurs paragraphes. Terminez par une note de 1 à 10 sur une ligne séparée "
         "(par exemple : « Note : 8/10 »)."
     )
+    validator = (lambda raw: _validate_merge(raw, ground_text)) if ground_text else _validate_merge
     return _run_retries(client, model, user, context, "merge", MERGE_SYSTEM_PROMPT,
-                        MERGE_CORRECTIVE_NOTE, _validate_merge, keep_best=True)
+                        MERGE_CORRECTIVE_NOTE, validator, keep_best=True)
 
 
 def _tail_repeats(raw):
@@ -664,7 +734,7 @@ def _grounding_absent_words(reply, text):
 
     A word counts only when it is capitalized mid-sentence (positional
     capitals at the start of a sentence are ignored), is distinctive (not in
-    _FAST_STOP, at least 4 letters), and has no occurrence in the book text
+    _GROUND_STOP, at least 4 letters), and has no occurrence in the book text
     (case- and diacritic-insensitive, substring match so plurals and
     inflected forms still hit).
     """
@@ -675,7 +745,7 @@ def _grounding_absent_words(reply, text):
         word = m.group()
         low = unicodedata.normalize("NFD", word.lower())
         low = "".join(c for c in low if not unicodedata.combining(c)).strip("'-’")
-        if len(low) < 4 or low in _FAST_STOP:
+        if len(low) < 4 or low in _GROUND_STOP:
             continue
         if not word[0].isupper():
             continue
@@ -708,7 +778,7 @@ def _validate_fast(raw, ground_text=None):
         return ("error", "fast summary loops: same text repeated over and over")
     if ground_text is not None:
         absent = _grounding_absent_words(raw, ground_text)
-        if len(absent) >= FAST_GROUND_ABSENT_MIN:
+        if len(absent) >= GROUND_ABSENT_MIN:
             report_bad_reply("fast", raw,
                              f"mentions words absent from the book: {', '.join(absent[:6])}"
                              f"{'...' if len(absent) > 6 else ''}")
@@ -834,7 +904,10 @@ def _split_mode_note(raw):
 def validate_csv(output):
     """Validate every row of the output CSV against its book file and prune bad rows.
 
-    A row is removed (pruned) when its book file exists and the reply:
+    Duplicate book entries (the same file path more than once) are detected
+    first and removed, keeping only the LAST row per path (consistent with
+    _rewrite_csv).  Then a row is removed (pruned) when its book file exists
+    and the reply:
       - starts with "[ERROR]", looks like an error/refusal, or is empty;
       - is shorter than VALIDATE_MIN_WORDS words;
       - is a fast-mode reply with too many empty lines (book text echoed back);
@@ -843,23 +916,35 @@ def validate_csv(output):
         (hallucination about a different book, see _grounding_absent_words).
 
     Rows whose book file is missing are kept (they cannot be judged).  Prints
-    the full list of pruned rows and rewrites the CSV (header + kept rows,
-    last row per path wins).  Does NOT call the model.
+    the full list of duplicates and pruned rows and rewrites the CSV (header +
+    kept rows).  Does NOT call the model.
     """
-    rows = {}
+    raw_rows = []
     if output.exists() and output.stat().st_size:
         with open(output, newline="", encoding="utf-8") as fh:
             for row in csv.reader(fh):
                 if len(row) >= 2 and row[0] != "file path":  # skip header / bad rows
-                    rows[row[0]] = row
-    if not rows:
+                    raw_rows.append(row)
+    if not raw_rows:
         print(f"nothing to validate in {output}", file=sys.stderr)
         return
-    print(f"validating {len(rows)} rows in {output} ...", file=sys.stderr)
+    print(f"validating {len(raw_rows)} rows in {output} ...", file=sys.stderr)
+
+    # Detect duplicate book entries (same path more than once): keep the LAST
+    # row per path, list the earlier ones as duplicates.
+    last_idx, counts = {}, {}
+    for i, row in enumerate(raw_rows):
+        last_idx[row[0]] = i
+        counts[row[0]] = counts.get(row[0], 0) + 1
+    rows, duplicates = [], []
+    for i, row in enumerate(raw_rows):
+        if i == last_idx[row[0]]:
+            rows.append(row)
+        else:
+            duplicates.append((row[0], counts[row[0]]))
 
     kept, pruned = {}, []
-    for path, row in rows.items():
-        raw = row[1]
+    for path, raw in ((row[0], row[1]) for row in rows):
         try:
             text = preprocess_text(Path(path).read_text(encoding="utf-8", errors="replace"))
         except OSError:
@@ -878,7 +963,7 @@ def validate_csv(output):
         if content.strip() and _tail_repeats(content):
             reasons.append("loops on the same text")
         absent = _grounding_absent_words(content, text)
-        if len(absent) >= FAST_GROUND_ABSENT_MIN:
+        if len(absent) >= GROUND_ABSENT_MIN:
             reasons.append("hallucination: words absent from the book: "
                            + ", ".join(absent[:8]) + ("..." if len(absent) > 8 else ""))
         if reasons:
@@ -891,8 +976,13 @@ def validate_csv(output):
         writer.writerow(["file path", "llm output"])
         writer.writerows(kept.items())
 
-    print(f"validated {len(rows)} rows: kept {len(kept)}, pruned {len(pruned)} "
+    print(f"validated {len(raw_rows)} rows: {len(duplicates)} duplicate(s) removed, "
+          f"{len(pruned)} bad row(s) pruned, {len(kept)} kept "
           f"-> remaining rows written back to {output}", file=sys.stderr)
+    for path, n in duplicates:
+        print(f"  - {path}", file=sys.stderr)
+        print(f"      duplicate entry: same path appears {n} times; the last row was kept",
+              file=sys.stderr)
     for path, reasons, raw in pruned:
         head = " ".join(raw.split())
         if len(head) > 90:
@@ -934,10 +1024,11 @@ def main():
                              f"the first (default: {MAX_ATTEMPTS})")
     parser.add_argument("--validate", action="store_true",
                         help="validate every row of the output CSV against its book "
-                             "file and prune (remove) bad rows: [ERROR] rows, empty or "
-                             "too-short replies, echoed book text, looping replies, and "
-                             "hallucinations (names absent from the book). Prints the "
-                             "pruned list and rewrites the CSV. Does not call the model.")
+                             "file and prune (remove) bad rows: duplicate entries for "
+                             "the same book, [ERROR] rows, empty or too-short replies, "
+                             "echoed book text, looping replies, and hallucinations "
+                             "(names absent from the book). Prints the pruned list and "
+                             "rewrites the CSV. Does not call the model.")
     args = parser.parse_args()
 
     if args.limit < 0:
@@ -1061,19 +1152,22 @@ def main():
                         for k, chunk in enumerate(chunks, 1):
                             raise_if_stop()
                             print(f"     passage {k}/{len(chunks)}", file=sys.stderr)
-                            chunk_summary = summarize_chunk(client, args.model, chunk, context)
+                            chunk_summary = summarize_chunk(client, args.model, chunk, context,
+                                                            ground_text=text)
                             print_llm_output(f"passage {k}/{len(chunks)} summary", chunk_summary)
                             summaries.append(chunk_summary)
                             if VERBOSE:
                                 print(f"        -> {len(chunk_summary.split())} words",
                                       file=sys.stderr)
-                        raw = merge_summaries(client, args.model, summaries, context)
+                        raw = merge_summaries(client, args.model, summaries, context,
+                                              ground_text=text)
                         source_for_expand = "\n\n".join(summaries)
                         mode_note = f"[CHUNKED: {len(chunks)} passages]\n"
                     if len(raw.split()) < MIN_SUMMARY_WORDS:
                         print(f"     summary only {len(raw.split())} words -> asking for a longer one",
                               file=sys.stderr)
-                        raw = expand_summary(client, args.model, source_for_expand, raw, context)
+                        raw = expand_summary(client, args.model, source_for_expand, raw, context,
+                                             ground_text=text)
                         print(f"     now {len(raw.split())} words", file=sys.stderr)
                 if VERBOSE:
                     print(f"     book done in {time.monotonic() - book_t0:.1f}s", file=sys.stderr)

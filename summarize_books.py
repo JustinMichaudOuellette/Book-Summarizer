@@ -31,7 +31,9 @@ it is a hallucination about a different book (several capitalized words with
 no occurrence in the book text).  Bad replies are retried up to the
 --retries attempt count (default 3); the chunk/merge pipeline and the
 expansion step are skipped entirely.  If every attempt is still too short,
-the longest reply is kept with a warning instead of failing the book.  In fast mode a failed book is NOT written to the CSV at all (it
+the longest reply is kept with a warning instead of failing the book, as
+long as it reaches the 50-word floor that --validate also enforces; below
+that the book fails.  In fast mode a failed book is NOT written to the CSV at all (it
 keeps no "[ERROR]" row), so it is retried on the next run.
 
 If the output CSV already exists, books already present in it (with a real
@@ -50,8 +52,11 @@ the merged final summary.
 In every mode each reply is validated BEFORE it is stored: error-looking,
 empty, too-short, and hallucinated replies (several capitalized words absent
 from the book text) are rejected and retried, so bad entries are not written
-to the CSV.  Run with --validate to re-check existing rows and prune the bad
-ones.  A rejected reply is retried up to --retries times: the first retry
+to the CSV.  A reply that never reaches the 50-word floor (the same minimum
+--validate enforces) is not stored either: the book fails and is retried on
+the next run instead of polluting the CSV.  Run with --validate to re-check
+existing rows and prune the bad ones.  A rejected reply is retried up to
+--retries times: the first retry
 re-asks the identical prompt (a true rollback, no feedback about the
 failure), later retries append a corrective note, and the sampling
 temperature rises with each attempt so the re-asks actually differ.
@@ -220,6 +225,10 @@ MERGE_CORRECTIVE_NOTE = (
 # the book text, not a summary.
 FAST_MIN_WORDS = 50
 FAST_MAX_EMPTY_LINES = 5
+# Absolute floor for anything written to the CSV: --validate prunes replies
+# below this many words, so write-time validation must never store one (see
+# _run_retries `floor`).  Same value as fast mode's minimum.
+VALIDATE_MIN_WORDS = 50
 # A fast-mode reply whose last 15 chars reappear more than 5 times in the
 # whole reply is almost certainly the model stuck looping the same text over
 # and over instead of summarizing.
@@ -423,7 +432,7 @@ CORRECTIVE_NOTE = (
 
 
 def _run_retries(client, model, user, context, label, system_prompt,
-                 corrective_note, validator, keep_best=False):
+                 corrective_note, validator, keep_best=False, floor=None):
     """Call the model up to MAX_ATTEMPTS times; re-asks vary prompt and sampling.
 
     Retry strategy: the first retry (attempt 2) re-asks the IDENTICAL original
@@ -438,7 +447,10 @@ def _run_retries(client, model, user, context, label, system_prompt,
     for a too-short reply, or ("error", reason) for an error-looking reply
     (never eligible for the fallback).  When `keep_best` is set and every
     attempt is too short, the longest reply is returned with a warning
-    instead of raising, so the book still completes.
+    instead of raising, so the book still completes - but only if it has at
+    least `floor` words when a floor is given (all callers pass
+    VALIDATE_MIN_WORDS): anything shorter would be pruned by --validate, so
+    it raises instead and the book is not stored.
     """
     last_exc = None
     best, best_words = "", 0
@@ -467,6 +479,12 @@ def _run_retries(client, model, user, context, label, system_prompt,
             # prompt, so the retries never grow the prompt past --num-ctx.
             user = base_user + (corrective_note if attempt >= 1 else "")
     if keep_best and best:
+        if floor is not None and best_words < floor:
+            print(f"  ! all {label} attempts too short; best is only {best_words} words "
+                  f"(below the {floor}-word minimum) -> not storing this reply",
+                  file=sys.stderr)
+            raise ValueError(f"best {label} reply too short ({best_words} words < "
+                             f"{floor}-word minimum)")
         print(f"  ! all {label} attempts too short; using the longest one "
               f"({best_words} words)", file=sys.stderr)
         return best
@@ -477,6 +495,9 @@ def _validate_summary(raw, ground_text=None):
     if contains_error(raw):
         report_bad_reply("summary", raw, "looks like an error")
         return ("error", "summary looks like an error")
+    if _tail_repeats(raw):
+        report_bad_reply("summary", raw, "repeats the same text over and over")
+        return ("error", "summary loops: same text repeated over and over")
     if ground_text is not None:
         absent = _grounding_absent_words(raw, ground_text)
         if len(absent) >= GROUND_ABSENT_MIN:
@@ -510,6 +531,9 @@ def _validate_expand(raw, ground_text=None):
     if words < MIN_SUMMARY_WORDS:
         report_bad_reply("expansion", raw, f"only {words} words")
         return ("short", f"expanded summary too short ({words} words)")
+    if _tail_repeats(raw):
+        report_bad_reply("expansion", raw, "repeats the same text over and over")
+        return ("error", "expanded summary loops: same text repeated over and over")
     if ground_text is not None:
         absent = _grounding_absent_words(raw, ground_text)
         if len(absent) >= GROUND_ABSENT_MIN:
@@ -530,8 +554,9 @@ def expand_summary(client, model, source, summary, context, ground_text=None):
     words, that look like an error (see contains_error), or that mention
     several capitalized words absent from the book text are treated as
     failures and retried.  If every attempt is still too short, the longest
-    one is returned with a warning instead of failing the book; error-looking
-    replies always raise.
+    one is returned with a warning instead of failing the book, as long as it
+    reaches VALIDATE_MIN_WORDS words; below that it raises so the book is
+    not stored.  Error-looking replies always raise.
     """
     user = (
         "Voici à nouveau le contenu du livre.\nCONTENU DU LIVRE DÉBUT\n"
@@ -543,7 +568,8 @@ def expand_summary(client, model, source, summary, context, ground_text=None):
     )
     validator = (lambda raw: _validate_expand(raw, ground_text)) if ground_text else _validate_expand
     return _run_retries(client, model, user, context, "expansion", SYSTEM_PROMPT,
-                        CORRECTIVE_NOTE, validator, keep_best=True)
+                        CORRECTIVE_NOTE, validator, keep_best=True,
+                        floor=VALIDATE_MIN_WORDS)
 
 
 def chunk_text(text, chunk_chars):
@@ -643,6 +669,9 @@ def _validate_chunk(raw, ground_text=None):
     if words < MIN_CHUNK_WORDS:
         report_bad_reply("chunk", raw, f"only {words} words")
         return ("error", f"chunk summary too short ({words} words)")
+    if _tail_repeats(raw):
+        report_bad_reply("chunk", raw, "repeats the same text over and over")
+        return ("error", "chunk summary loops: same text repeated over and over")
     if ground_text is not None:
         absent = _grounding_absent_words(raw, ground_text)
         if len(absent) >= GROUND_ABSENT_MIN:
@@ -677,6 +706,9 @@ def _validate_merge(raw, ground_text=None):
     if words < MIN_SUMMARY_WORDS:
         report_bad_reply("merge", raw, f"only {words} words")
         return ("short", f"merge summary too short ({words} words)")
+    if _tail_repeats(raw):
+        report_bad_reply("merge", raw, "repeats the same text over and over")
+        return ("error", "merge summary loops: same text repeated over and over")
     if ground_text is not None:
         absent = _grounding_absent_words(raw, ground_text)
         if len(absent) >= GROUND_ABSENT_MIN:
@@ -697,8 +729,9 @@ def merge_summaries(client, model, summaries, context, ground_text=None):
     text, is given) mention several capitalized words absent from the book
     are treated as failures and retried.  If every attempt is still too
     short, the longest one is returned with a warning instead of failing the
-    book (main() then gives expand_summary one more chance); error-looking
-    replies always raise.
+    book (main() then gives expand_summary one more chance), as long as it
+    reaches VALIDATE_MIN_WORDS words; below that it raises so the book is
+    not stored.  Error-looking replies always raise.
     """
     body = "\n\n".join(f"- {s}" for s in summaries)
     user = (
@@ -712,7 +745,8 @@ def merge_summaries(client, model, summaries, context, ground_text=None):
     )
     validator = (lambda raw: _validate_merge(raw, ground_text)) if ground_text else _validate_merge
     return _run_retries(client, model, user, context, "merge", MERGE_SYSTEM_PROMPT,
-                        MERGE_CORRECTIVE_NOTE, validator, keep_best=True)
+                        MERGE_CORRECTIVE_NOTE, validator, keep_best=True,
+                        floor=VALIDATE_MIN_WORDS)
 
 
 def _tail_repeats(raw):
@@ -798,7 +832,9 @@ def summarize_fast(client, model, text, context, ground_text=None):
     hallucination about a different book: several capitalized words with no
     occurrence in the book text.  Bad replies are retried up to
     MAX_ATTEMPTS attempts; if every attempt is too short, the longest one is
-    kept with a warning instead of failing the book.
+    kept with a warning instead of failing the book, as long as it reaches
+    VALIDATE_MIN_WORDS words (the floor --validate enforces); below that it
+    raises so the book is not stored.
     """
     user = (
         "DÉBUT DU LIVRE\n"
@@ -808,7 +844,8 @@ def summarize_fast(client, model, text, context, ground_text=None):
     )
     validator = (lambda raw: _validate_fast(raw, ground_text)) if ground_text else _validate_fast
     return _run_retries(client, model, user, context, "essai", FAST_SYSTEM_PROMPT,
-                        FAST_CORRECTIVE_NOTE, validator, keep_best=True)
+                        FAST_CORRECTIVE_NOTE, validator, keep_best=True,
+                        floor=VALIDATE_MIN_WORDS)
 
 
 BAD_REPLY_HEAD = 300           # chars of a rejected reply shown by default (full in --verbose)
@@ -886,9 +923,6 @@ def _rewrite_csv(output, new_rows):
         writer = csv.writer(fh)
         writer.writerow(["file path", "llm output"])
         writer.writerows(rows.values())
-
-
-VALIDATE_MIN_WORDS = 50    # below this a reply is pruned as degenerate (same floor as fast mode)
 
 
 def _split_mode_note(raw):

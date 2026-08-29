@@ -1,6 +1,6 @@
 # Book Summarizer
 
-Batch-summarize `.txt` books with [Ollama](https://ollama.com) and a local LLM, writing one row per book to a CSV.
+Batch-summarize `.txt` books with [Ollama](https://ollama.com) and a local LLM, writing one row per book to an Excel spreadsheet (`.xlsx`).
 
 The model reads the **full text of every book** — never a truncated excerpt. Books that fit the context window are summarized in one pass; bigger books are split into passages, each summarized separately, and the passage summaries are merged into the final summary.
 
@@ -12,8 +12,8 @@ All prompts are in French and the model is asked to produce a **~500-word French
   - fits in context → single-shot summary;
   - too big → chunk-compact: each passage summarized in 200–300 French words, then merged into the final summary.
 - **Plain-text replies** — the model answers in free-form French prose (no JSON, no fragile structured parsing).
-- **Resumable** — the output CSV is parsed on startup; books already processed are skipped automatically, previously failed books are retried.
-- **Per-book robustness** — each model call retries up to 3 times (empty or degenerate replies included), and results are flushed to the CSV after every book.
+- **Resumable** — the output spreadsheet is parsed on startup; books already processed are skipped automatically, previously failed books are retried.
+- **Per-book robustness** — each model call retries up to 3 times (empty or degenerate replies included), and results are saved to the spreadsheet after every book.
 - **Progress on screen** — `File` + summary per book, `[CHUNKED: N passages]` marker, and a `--verbose` mode with timing and raw replies.
 - **Stop anytime** — press `ESC` in the console to abort the run gracefully (works even mid-call; `Ctrl-C` also works). The in-flight book is not recorded and is retried on the next run.
 
@@ -21,7 +21,7 @@ All prompts are in French and the model is asked to produce a **~500-word French
 
 - Python 3.10+
 - An [Ollama](https://ollama.com) server running locally (default `http://127.0.0.1:11434`)
-- The Python client: `pip install ollama`
+- The Python client and the spreadsheet writer: `pip install ollama openpyxl`
 - A model pulled, e.g.:
 
 ```bash
@@ -35,7 +35,7 @@ The default model is `mistral-nemo:12b` (12B, ~7 GB quantized, native 128k conte
 ```bash
 git clone <your-repo-url>
 cd <your-repo>
-pip install ollama
+pip install ollama openpyxl
 ```
 
 ## Usage
@@ -59,7 +59,7 @@ python summarize_books.py "books/Africa" -n 5
 python summarize_books.py "books/Africa" -n 5 --verbose
 ```
 
-Re-running the same command **skips books already in the CSV** and picks up where the previous run stopped. Books that previously errored are attempted again.
+Re-running the same command **skips books already in the spreadsheet** and picks up where the previous run stopped. Books that previously errored are attempted again.
 
 ## Options
 
@@ -67,7 +67,7 @@ Re-running the same command **skips books already in the CSV** and picks up wher
 | --- | --- | --- |
 | `folder` | — | Folder containing the books (`.txt`, scanned recursively) |
 | `--model` | `mistral-nemo:12b` | Ollama model to use |
-| `--output` | `book_reviews.csv` | Output CSV path |
+| `--output` | `book_reviews.xlsx` | Output spreadsheet path |
 | `--num-ctx` | `49152` | Context window in tokens (`0` = auto-detect from the model) |
 | `--chunk-size` | `45000` | Max tokens per passage when a book is chunked (kept below `--num-ctx` automatically) |
 | `-n, --limit` | `0` | Process at most N books, in sorted order (`0` = all) |
@@ -77,23 +77,23 @@ Re-running the same command **skips books already in the CSV** and picks up wher
 
 ## Output
 
-CSV with two columns:
+Excel spreadsheet (`.xlsx`) with two columns:
 
 | `file path` | `llm output` |
 | --- | --- |
 | `books/FR Nouvelles/Żywila Powiastka z Dziejów Litewskich.txt` | `Le livre "Żywila" est une légende lithuanienne ... Note : 8/10` |
 
-The `llm output` cell holds the model's raw reply (French summary + `Note : X/10`). On screen, each result is printed as `File` + `Summary`, prefixed with `[CHUNKED: N passages]` when the book was chunked. Failures are stored as `[ERROR] <reason>` and are retried on the next run.
+The `llm output` cell holds the model's raw reply (French summary + `Note : X/10`). On screen, each result is printed as `File` + `Summary`, prefixed with `[CHUNKED: N passages]` when the book was chunked. Failures are stored as `[ERROR] <reason>` and are retried on the next run. The workbook is rewritten (atomically) after every book, so progress survives a crash; `--validate` prunes bad rows from the file.
 
 ## How it works
 
-1. **Skip already-done books** — the output CSV is read first; rows with a real reply are skipped, `[ERROR]` rows are retried.
+1. **Skip already-done books** — the output spreadsheet is read first; rows with a real reply are skipped, `[ERROR]` rows are retried.
 2. **Read the book** (`*.txt`, UTF-8 with fallback).
 3. **Single-shot or chunked**:
    - if the estimated token count fits in `--num-ctx` (minus a 2500-token answer reserve), the whole text goes in one call;
    - otherwise it is split on paragraph boundaries into passages of up to `--chunk-size` tokens. Each passage is summarized (200–300 words, French, `CHUNK_SYSTEM_PROMPT`), then all passage summaries are merged into the final ~500-word summary + score (`MERGE_SYSTEM_PROMPT`).
 4. **Length correction** — if the final summary is under 350 words, one expansion pass asks for a longer one.
-5. **Write** — the row is appended to the CSV and flushed immediately.
+5. **Write** — the row is added to the workbook and saved immediately.
 
 Every model call retries up to 3 times with a French corrective prompt when the reply is empty or degenerate (e.g. shorter than 50 words for a passage), and replies are capped at 1200 tokens (`num_predict`) so a runaway generation can never hang a run.
 
@@ -113,8 +113,8 @@ The KV cache is the VRAM driver, not the chunk size:
 | `ModelNotFoundError` / model not found | `ollama pull mistral-nemo:12b` (or your `--model`) |
 | Very slow, or "stuck" on a large book | Lower `--num-ctx` (e.g. `49152`) or restart ollama with `OLLAMA_KV_CACHE_TYPE=q8_0`; check `ollama list` / GPU usage |
 | High CPU churn between passages | Add `--no-prompt-cache` (ollama saves/evicts GBs of KV state between chunk requests by default) |
-| A call appears to generate forever | Fixed: replies are capped at 1200 tokens (`num_predict`); re-run and the CSV resume skips finished books |
-| A book shows `[ERROR]` in the CSV | It will be retried automatically on the next run; use `--verbose` to see the raw failure |
+| A call appears to generate forever | Fixed: replies are capped at 1200 tokens (`num_predict`); re-run and the spreadsheet resume skips finished books |
+| A book shows `[ERROR]` in the spreadsheet | It will be retried automatically on the next run; use `--verbose` to see the raw failure |
 | Re-run skips too many books | Rows starting with `[ERROR]` are never skipped — only successful replies are |
 
 ## License

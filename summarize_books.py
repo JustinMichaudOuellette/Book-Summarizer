@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize books (.txt) in a folder using Ollama and write results to a CSV.
+"""Summarize books (.txt) in a folder using Ollama and write results to a spreadsheet.
 
 For each book the FULL text is fed to the model (mistral-nemo:12b by default).
 The raw text is first preprocessed: leading spaces are removed from each
@@ -9,7 +9,8 @@ Books that fit in the context window are summarized in one shot; bigger books
 are split into passages (~--chunk-size tokens, default 45000, near the safe
 limit), each summarized in 300-400 French words, then the passage summaries
 are merged into the final ~500-word summary plus a 1-10 score.  The final
-reply is stored in the CSV (column "llm output") and shown on screen.
+reply is stored in the output spreadsheet (column "llm output") and shown
+on screen.
 
 Usage examples:
   python summarize_books.py "Africa"                 # all books
@@ -17,7 +18,7 @@ Usage examples:
   python summarize_books.py "Africa" -n 5 --verbose  # show timing + raw replies
   python summarize_books.py "Africa" --fast          # fast mode: one call per book
   python summarize_books.py "Africa" --retries 5     # up to 5 attempts per model call
-  python summarize_books.py . --validate             # check the CSV and prune bad rows
+  python summarize_books.py . --validate             # check the output file and prune bad rows
 
 Fast mode (--fast) trades depth for speed: each book is sent to the model in
 a SINGLE call, using only the start of the book (the first ~--chunk-size
@@ -33,34 +34,37 @@ no occurrence in the book text).  Bad replies are retried up to the
 expansion step are skipped entirely.  If every attempt is still too short,
 the longest reply is kept with a warning instead of failing the book, as
 long as it reaches the 50-word floor that --validate also enforces; below
-that the book fails.  In fast mode a failed book is NOT written to the CSV at all (it
-keeps no "[ERROR]" row), so it is retried on the next run.
+that the book fails.  In fast mode a failed book is NOT written to the output
+file at all (it keeps no "[ERROR]" row), so it is retried on the next run.
 
-If the output CSV already exists, books already present in it (with a real
+If the output file already exists, books already present in it (with a real
 reply, not "[ERROR]") are skipped automatically; re-running picks up where
 the previous run stopped.  Failed books are retried.  The -n limit counts
-only books not yet in the CSV and takes the LAST N of them in sorted order,
-so re-running with the same -n analyzes the next N unprocessed books instead
-of re-skipping the already-processed ones.
+only books not yet in the output file and takes the LAST N of them in sorted
+order, so re-running with the same -n analyzes the next N unprocessed books
+instead of re-skipping the already-processed ones.
 
 Press ESC at any time to stop (Ctrl-C also works); the current book is not
 recorded and will be retried on the next run.
 
-Each result is printed on screen AND appended to the CSV.  For chunked
-books, every passage summary is also shown in full on screen, followed by
-the merged final summary.
+Each result is printed on screen AND written to the output file (saved after
+every book, so progress survives a crash).  For chunked books, every passage
+summary is also shown in full on screen, followed by the merged final
+summary.
 In every mode each reply is validated BEFORE it is stored: error-looking,
 empty, too-short, and hallucinated replies (several capitalized words absent
 from the book text) are rejected and retried, so bad entries are not written
-to the CSV.  A reply that never reaches the 50-word floor (the same minimum
---validate enforces) is not stored either: the book fails and is retried on
-the next run instead of polluting the CSV.  Run with --validate to re-check
-existing rows and prune the bad ones.  A rejected reply is retried up to
---retries times: the first retry
+to the output file.  A reply that never reaches the 50-word floor (the same
+minimum --validate enforces) is not stored either: the book fails and is
+retried on the next run instead of polluting the file.  Run with --validate
+to re-check existing rows and prune the bad ones.  A rejected reply is
+retried up to --retries times: the first retry
 re-asks the identical prompt (a true rollback, no feedback about the
 failure), later retries append a corrective note, and the sampling
 temperature rises with each attempt so the re-asks actually differ.
-CSV columns: file path, llm output (the model's full plain-text reply).
+Spreadsheet columns: file path, llm output (the model's full plain-text
+reply).  The output is an .xlsx workbook (openpyxl), one row per book, with
+the same two columns the old CSV had.
 
 The prompt sent to the model is written in French and asks for a ~500-word
 summary of the book plus a score from 1 to 10, both in French.  Each passage
@@ -76,7 +80,6 @@ OLLAMA_KV_CACHE_TYPE=q8_0.
 
 import argparse
 import bisect
-import csv
 import math
 import os
 import re
@@ -89,6 +92,7 @@ from pathlib import Path
 
 import httpx
 import ollama
+import openpyxl
 
 DEFAULT_MODEL = "mistral-nemo:12b"
 DEFAULT_NUM_CTX = 49152        # fits 16 GB VRAM with headroom (weights ~7 GB + f16 KV)
@@ -225,9 +229,9 @@ MERGE_CORRECTIVE_NOTE = (
 # the book text, not a summary.
 FAST_MIN_WORDS = 50
 FAST_MAX_EMPTY_LINES = 5
-# Absolute floor for anything written to the CSV: --validate prunes replies
-# below this many words, so write-time validation must never store one (see
-# _run_retries `floor`).  Same value as fast mode's minimum.
+# Absolute floor for anything written to the output file: --validate prunes
+# replies below this many words, so write-time validation must never store
+# one (see _run_retries `floor`).  Same value as fast mode's minimum.
 VALIDATE_MIN_WORDS = 50
 # A fast-mode reply whose last 15 chars reappear more than 5 times in the
 # whole reply is almost certainly the model stuck looping the same text over
@@ -290,7 +294,10 @@ FAST_CORRECTIVE_NOTE = (
 # je ne peux pas...", "failed to generate").  Deliberately narrow: common
 # French words like "exception", "impossible de" or "une erreur s'est
 # produite" also appear in legitimate book summaries, and a false positive
-# would fail a book for no reason.
+# would fail a book for no reason.  The "je suis un modèle de langage ..."
+# variants cover the model answering "who are you?" instead of summarizing
+# the book (observed in real runs): a book summary never describes the LLM
+# itself, and the corrective note re-asks for a grounded summary.
 ERROR_MARKERS = (
     "[error]",
     "error:",
@@ -301,6 +308,15 @@ ERROR_MARKERS = (
     "je ne saurais",
     "failed to",
     "internal server error",
+    "je suis un modèle de langage",
+    "je suis une intelligence artificielle",
+    "je suis une ia",
+    "je suis un assistant",
+    "je suis un programme",
+    "je suis un chatbot",
+    "en tant que modèle de langage",
+    "en tant qu'intelligence artificielle",
+    "en tant qu'ia",
 )
 
 
@@ -885,44 +901,59 @@ def print_result(path, raw):
     print(flush=True)
 
 
+OUTPUT_HEADER = ("file path", "llm output")
+
+
+def _load_rows(output_path):
+    """Return [[path, llm_output], ...] read from the .xlsx output file.
+
+    Skips the header row; an empty or missing file yields [].  Empty "llm
+    output" cells come back as "".  Kept as a list (not deduplicated) so
+    --validate can still report duplicate book entries.
+    """
+    rows = []
+    if not output_path.exists():
+        return rows
+    wb = openpyxl.load_workbook(output_path, read_only=True, data_only=True)
+    try:
+        for i, row in enumerate(wb.active.iter_rows(values_only=True)):
+            if i == 0 or not row or row[0] in (None, ""):
+                continue  # header row / empty rows
+            out = row[1] if len(row) > 1 and row[1] is not None else ""
+            rows.append([str(row[0]), str(out)])
+    finally:
+        wb.close()
+    return rows
+
+
+def _save_rows(output_path, rows):
+    """Write the header and every row to the .xlsx output file.
+
+    The save is atomic: the workbook is written to a temp file next to the
+    output, then moved over it, so a crash mid-save never corrupts the
+    previous file (a full rewrite is required because xlsx cannot append).
+    """
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(OUTPUT_HEADER)
+    for row in rows:
+        ws.append([row[0], row[1] if len(row) > 1 else ""])
+    tmp = output_path.with_name(output_path.name + ".tmp")
+    wb.save(tmp)
+    os.replace(tmp, output_path)
+
+
 def already_done(output_path):
-    """Return paths already successfully processed, from an existing CSV.
+    """Return paths already successfully processed, from an existing output file.
 
     Books whose row has an empty "llm output" or one starting with "[ERROR]"
     are treated as failures and are NOT skipped, so they get retried.
     """
     done = set()
-    if not output_path.exists():
-        return done
-    with open(output_path, newline="", encoding="utf-8") as fh:
-        for row in csv.reader(fh):
-            if len(row) < 2 or row[0] == "file path":  # skip header / bad rows
-                continue
-            if row[1].strip() and not row[1].lstrip().startswith("[ERROR]"):
-                done.add(row[0])
+    for path, out in _load_rows(output_path):
+        if out.strip() and not out.lstrip().startswith("[ERROR]"):
+            done.add(path)
     return done
-
-
-def _rewrite_csv(output, new_rows):
-    """Rewrite the CSV deduplicated: last row per path wins.
-
-    Keeps rows from previous runs, lets this run's rows replace earlier ones
-    for the same path (so a book that failed then succeeded does not keep a
-    stale [ERROR] row), and always writes the header.
-    """
-    rows = {}
-    if output.exists() and output.stat().st_size:
-        with open(output, newline="", encoding="utf-8") as fh:
-            for row in csv.reader(fh):
-                if len(row) >= 2 and row[0] != "file path":  # skip header / bad rows
-                    rows[row[0]] = row
-    for row in new_rows:
-        if len(row) >= 2:
-            rows[row[0]] = row
-    with open(output, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(["file path", "llm output"])
-        writer.writerows(rows.values())
 
 
 def _split_mode_note(raw):
@@ -935,13 +966,13 @@ def _split_mode_note(raw):
     return "", raw
 
 
-def validate_csv(output):
-    """Validate every row of the output CSV against its book file and prune bad rows.
+def validate_output(output):
+    """Validate every row of the output spreadsheet against its book file and prune bad rows.
 
     Duplicate book entries (the same file path more than once) are detected
-    first and removed, keeping only the LAST row per path (consistent with
-    _rewrite_csv).  Then a row is removed (pruned) when its book file exists
-    and the reply:
+    first and removed, keeping only the LAST row per path (the dict in main()
+    deduplicates the same way).  Then a row is removed (pruned) when its book
+    file exists and the reply:
       - starts with "[ERROR]", looks like an error/refusal, or is empty;
       - is shorter than VALIDATE_MIN_WORDS words;
       - is a fast-mode reply with too many empty lines (book text echoed back);
@@ -950,15 +981,10 @@ def validate_csv(output):
         (hallucination about a different book, see _grounding_absent_words).
 
     Rows whose book file is missing are kept (they cannot be judged).  Prints
-    the full list of duplicates and pruned rows and rewrites the CSV (header +
+    the full list of duplicates and pruned rows and rewrites the file (header +
     kept rows).  Does NOT call the model.
     """
-    raw_rows = []
-    if output.exists() and output.stat().st_size:
-        with open(output, newline="", encoding="utf-8") as fh:
-            for row in csv.reader(fh):
-                if len(row) >= 2 and row[0] != "file path":  # skip header / bad rows
-                    raw_rows.append(row)
+    raw_rows = _load_rows(output)
     if not raw_rows:
         print(f"nothing to validate in {output}", file=sys.stderr)
         return
@@ -1005,10 +1031,7 @@ def validate_csv(output):
         else:
             kept[path] = raw
 
-    with open(output, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(["file path", "llm output"])
-        writer.writerows(kept.items())
+    _save_rows(output, [[path, raw] for path, raw in kept.items()])
 
     print(f"validated {len(raw_rows)} rows: {len(duplicates)} duplicate(s) removed, "
           f"{len(pruned)} bad row(s) pruned, {len(kept)} kept "
@@ -1031,7 +1054,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", help="folder containing the books (.txt, scanned recursively)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"ollama model (default: {DEFAULT_MODEL})")
-    parser.add_argument("--output", default="book_reviews.csv", help="output CSV path")
+    parser.add_argument("--output", default="book_reviews.xlsx",
+                        help="output spreadsheet (.xlsx) path (default: book_reviews.xlsx)")
     parser.add_argument("--num-ctx", type=int, default=DEFAULT_NUM_CTX,
                         help=f"context window in tokens (default: {DEFAULT_NUM_CTX}; "
                              "use 0 to auto-detect from the model)")
@@ -1044,7 +1068,7 @@ def main():
                              "book (the first ~--chunk-size tokens), summary of at least "
                              "100 words, no upper limit, no score line")
     parser.add_argument("-n", "--limit", type=int, default=0,
-                        help="process at most N books not yet in the output CSV, "
+                        help="process at most N books not yet in the output file, "
                              "in sorted order, taking the LAST N (0 = all)")
     parser.add_argument("--verbose", action="store_true",
                         help="print extra detail: per-call timing, token counts, raw replies")
@@ -1057,12 +1081,12 @@ def main():
                         help=f"maximum number of attempts per model call, including "
                              f"the first (default: {MAX_ATTEMPTS})")
     parser.add_argument("--validate", action="store_true",
-                        help="validate every row of the output CSV against its book "
-                             "file and prune (remove) bad rows: duplicate entries for "
-                             "the same book, [ERROR] rows, empty or too-short replies, "
-                             "echoed book text, looping replies, and hallucinations "
-                             "(names absent from the book). Prints the pruned list and "
-                             "rewrites the CSV. Does not call the model.")
+                        help="validate every row of the output spreadsheet against its "
+                             "book file and prune (remove) bad rows: duplicate entries "
+                             "for the same book, [ERROR] rows, empty or too-short "
+                             "replies, echoed book text, looping replies, and "
+                             "hallucinations (names absent from the book). Prints the "
+                             "pruned list and rewrites the file. Does not call the model.")
     args = parser.parse_args()
 
     if args.limit < 0:
@@ -1077,7 +1101,7 @@ def main():
         parser.error("--retries must be >= 1")
 
     if args.validate:
-        validate_csv(Path(args.output))
+        validate_output(Path(args.output))
         return
 
     VERBOSE = args.verbose
@@ -1097,10 +1121,11 @@ def main():
         sys.exit(1)
 
     output = Path(args.output)
-    # Parse the CSV if it already exists, so books processed in earlier runs
-    # are dropped BEFORE --limit is applied (previously-failed books are
-    # retried).  Otherwise -n N would re-pick the already-processed books and
-    # skip them all, instead of analyzing the next N unprocessed ones.
+    # Parse the output file if it already exists, so books processed in
+    # earlier runs are dropped BEFORE --limit is applied (previously-failed
+    # books are retried).  Otherwise -n N would re-pick the already-processed
+    # books and skip them all, instead of analyzing the next N unprocessed
+    # ones.
     resume_set = already_done(output)
     total_found = len(files)
     already_processed = len(resume_set)
@@ -1132,15 +1157,14 @@ def main():
     print(f"model {args.model}: context window {context} tokens "
           f"(up to {max_book_tokens:,} tokens of book text per call)", file=sys.stderr)
 
-    new_file = not output.exists() or output.stat().st_size == 0
-    out_fh = open(output, "a", newline="", encoding="utf-8")
-    writer = csv.writer(out_fh)
-    if new_file:
-        writer.writerow(["file path", "llm output"])
+    # In-memory rows (path -> [path, llm_output]); last row per path wins, so a
+    # book that failed then succeeded never keeps a stale [ERROR] row.  The
+    # whole workbook is saved after every book (xlsx cannot append in place),
+    # which keeps the file crash-safe just like the old per-book CSV flush.
+    rows = {row[0]: row for row in _load_rows(output)}
 
     processed = failed = 0
     stopped_by_user = False
-    run_rows = []
     try:
         for i, path in enumerate(files, 1):
             raise_if_stop()
@@ -1214,28 +1238,27 @@ def main():
                 print(f"  !! failed: {exc}", file=sys.stderr)
                 print_result(path, llm_output)
             except Exception as exc:
-                # Unexpected bug: don't bury it in the CSV as a retryable failure.
+                # Unexpected bug: don't bury it in the output file as a retryable failure.
                 print(f"  !! unexpected error for {path}:", file=sys.stderr)
                 traceback.print_exc()
                 raise
             if args.fast and failed_book:
-                # Fast mode: a failed book is not recorded in the CSV at all, so
-                # the next run retries it instead of keeping a "[ERROR]" row.
-                print("  !! not writing this book to the CSV (failed in fast mode)",
+                # Fast mode: a failed book is not recorded in the output file at
+                # all, so the next run retries it instead of keeping a "[ERROR]"
+                # row.
+                print("  !! not writing this book to the output file (failed in fast mode)",
                       file=sys.stderr)
             else:
-                writer.writerow([str(path), llm_output])
-                out_fh.flush()
-                run_rows.append([str(path), llm_output])
+                rows[str(path)] = [str(path), llm_output]
+                _save_rows(output, rows.values())
             processed += 1
     except (StopRequested, KeyboardInterrupt):
         stopped_by_user = True
     finally:
-        out_fh.close()
-        # Rewrite the CSV deduplicated (last row per path wins): a book that
-        # failed then succeeded on a later run would otherwise accumulate
-        # stale [ERROR] rows.
-        _rewrite_csv(output, run_rows)
+        if rows:
+            # Safety net: if the loop was interrupted mid-book, re-save so the
+            # file always holds the latest completed rows (idempotent).
+            _save_rows(output, rows.values())
 
     print(f"\ndone: {processed} processed, {failed} failed "
           f"-> results in {output}", file=sys.stderr)

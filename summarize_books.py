@@ -905,39 +905,54 @@ OUTPUT_HEADER = ("file path", "llm output")
 
 
 def _load_rows(output_path):
-    """Return [[path, llm_output], ...] read from the .xlsx output file.
+    """Return (header, rows) read from the .xlsx output file.
 
-    Skips the header row; an empty or missing file yields [].  Empty "llm
-    output" cells come back as "".  Kept as a list (not deduplicated) so
-    --validate can still report duplicate book entries.
+    `header` is the actual first row (falling back to OUTPUT_HEADER when the
+    file is missing), and `rows` is the list of data rows with ALL their
+    columns preserved (e.g. a "review" column added by review_summaries.py).
+    Skips the header row and empty rows; empty cells come back as "".  Kept
+    as a list (not deduplicated) so --validate can still report duplicate
+    book entries.
     """
+    header = list(OUTPUT_HEADER)
     rows = []
     if not output_path.exists():
-        return rows
+        return header, rows
     wb = openpyxl.load_workbook(output_path, read_only=True, data_only=True)
     try:
         for i, row in enumerate(wb.active.iter_rows(values_only=True)):
-            if i == 0 or not row or row[0] in (None, ""):
-                continue  # header row / empty rows
-            out = row[1] if len(row) > 1 and row[1] is not None else ""
-            rows.append([str(row[0]), str(out)])
+            if i == 0:
+                if row:
+                    header = ["" if c is None else str(c) for c in row]
+                continue
+            if not row or row[0] in (None, ""):
+                continue  # empty rows
+            rows.append(["" if c is None else str(c) for c in row])
     finally:
         wb.close()
-    return rows
+    return header, rows
 
 
-def _save_rows(output_path, rows):
+def _save_rows(output_path, rows, header=None):
     """Write the header and every row to the .xlsx output file.
 
-    The save is atomic: the workbook is written to a temp file next to the
-    output, then moved over it, so a crash mid-save never corrupts the
-    previous file (a full rewrite is required because xlsx cannot append).
+    Every column of each row is preserved (rows are padded with empty cells
+    to the header width), so a "review" column added by review_summaries.py
+    survives any rewrite.  The save is atomic: the workbook is written to a
+    temp file next to the output, then moved over it, so a crash mid-save
+    never corrupts the previous file (a full rewrite is required because
+    xlsx cannot append).
     """
+    if header is None:
+        header = list(OUTPUT_HEADER)
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.append(OUTPUT_HEADER)
+    ws.append(list(header))
     for row in rows:
-        ws.append([row[0], row[1] if len(row) > 1 else ""])
+        cells = list(row)
+        if len(cells) < len(header):
+            cells += [""] * (len(header) - len(cells))
+        ws.append(cells)
     tmp = output_path.with_name(output_path.name + ".tmp")
     wb.save(tmp)
     os.replace(tmp, output_path)
@@ -950,9 +965,10 @@ def already_done(output_path):
     are treated as failures and are NOT skipped, so they get retried.
     """
     done = set()
-    for path, out in _load_rows(output_path):
-        if out.strip() and not out.lstrip().startswith("[ERROR]"):
-            done.add(path)
+    _, rows = _load_rows(output_path)
+    for row in rows:
+        if len(row) > 1 and row[1].strip() and not row[1].lstrip().startswith("[ERROR]"):
+            done.add(row[0])
     return done
 
 
@@ -984,7 +1000,7 @@ def validate_output(output):
     the full list of duplicates and pruned rows and rewrites the file (header +
     kept rows).  Does NOT call the model.
     """
-    raw_rows = _load_rows(output)
+    header, raw_rows = _load_rows(output)
     if not raw_rows:
         print(f"nothing to validate in {output}", file=sys.stderr)
         return
@@ -1004,11 +1020,12 @@ def validate_output(output):
             duplicates.append((row[0], counts[row[0]]))
 
     kept, pruned = {}, []
-    for path, raw in ((row[0], row[1]) for row in rows):
+    for row in rows:
+        path, raw = row[0], row[1]
         try:
             text = preprocess_text(Path(path).read_text(encoding="utf-8", errors="replace"))
         except OSError:
-            kept[path] = raw  # file missing: cannot judge, keep
+            kept[path] = row  # file missing: cannot judge, keep
             continue
         note, content = _split_mode_note(raw)
         reasons = []
@@ -1029,9 +1046,9 @@ def validate_output(output):
         if reasons:
             pruned.append((path, reasons, raw))
         else:
-            kept[path] = raw
+            kept[path] = row
 
-    _save_rows(output, [[path, raw] for path, raw in kept.items()])
+    _save_rows(output, list(kept.values()), header)
 
     print(f"validated {len(raw_rows)} rows: {len(duplicates)} duplicate(s) removed, "
           f"{len(pruned)} bad row(s) pruned, {len(kept)} kept "
@@ -1157,11 +1174,13 @@ def main():
     print(f"model {args.model}: context window {context} tokens "
           f"(up to {max_book_tokens:,} tokens of book text per call)", file=sys.stderr)
 
-    # In-memory rows (path -> [path, llm_output]); last row per path wins, so a
-    # book that failed then succeeded never keeps a stale [ERROR] row.  The
-    # whole workbook is saved after every book (xlsx cannot append in place),
-    # which keeps the file crash-safe just like the old per-book CSV flush.
-    rows = {row[0]: row for row in _load_rows(output)}
+    # In-memory rows (path -> [path, llm_output, ...]); last row per path
+    # wins, so a book that failed then succeeded never keeps a stale [ERROR]
+    # row.  Extra columns (e.g. a "review" column) are preserved.  The whole
+    # workbook is saved after every book (xlsx cannot append in place), which
+    # keeps the file crash-safe just like the old per-book CSV flush.
+    header, loaded = _load_rows(output)
+    rows = {row[0]: row for row in loaded}
 
     processed = failed = 0
     stopped_by_user = False
@@ -1250,7 +1269,7 @@ def main():
                       file=sys.stderr)
             else:
                 rows[str(path)] = [str(path), llm_output]
-                _save_rows(output, rows.values())
+                _save_rows(output, rows.values(), header)
             processed += 1
     except (StopRequested, KeyboardInterrupt):
         stopped_by_user = True
@@ -1258,7 +1277,7 @@ def main():
         if rows:
             # Safety net: if the loop was interrupted mid-book, re-save so the
             # file always holds the latest completed rows (idempotent).
-            _save_rows(output, rows.values())
+            _save_rows(output, rows.values(), header)
 
     print(f"\ndone: {processed} processed, {failed} failed "
           f"-> results in {output}", file=sys.stderr)

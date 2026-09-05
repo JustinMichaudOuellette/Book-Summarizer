@@ -61,6 +61,17 @@ python summarize_books.py "books/Africa" -n 5 --verbose
 
 Re-running the same command **skips books already in the spreadsheet** and picks up where the previous run stopped. Books that previously errored are attempted again.
 
+## Reviewing summaries
+
+`review_summaries.py` walks every book whose `review` column is still empty, one at a time, showing the file path and the stored summary:
+
+```bash
+python review_summaries.py                 # review book_reviews.xlsx
+python review_summaries.py -o out.xlsx -e out_errors.csv
+```
+
+For each book press a single key (no Enter needed): `0`–`9` to rate it, `e` to mark it as a bad entry, or `q` to quit. The book title and summary are read aloud (Windows TTS, French voice when installed); pressing any key stops the reading — use `--no-tts` to disable. Ratings are stored in the `review` column (added to the spreadsheet on first use); `e` removes the row from the spreadsheet and appends it to the error file (`book_reviews_errors.csv` by default) with the date, so bad entries stay trackable. Rows whose reply starts with `[ERROR]` are moved to the error file automatically on startup. Progress is saved after every entry, so the next run resumes where you left off. `summarize_books.py` preserves the `review` column on every rewrite.
+
 ## Options
 
 | Option | Default | Description |
